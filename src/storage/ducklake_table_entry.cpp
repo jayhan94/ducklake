@@ -8,6 +8,7 @@
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_scan.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_transaction.hpp"
 
 #include "duckdb/common/sql_identifier.hpp"
@@ -777,7 +778,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	// the stats only rule out NULL values when they count no NULL in the committed rows
 	bool stats_show_no_nulls = false;
 	auto stats = GetTableStats(transaction);
-	if (stats && FileStatsShowNulls(col.Type())) {
+	if (stats && DuckLakeFileFormats::Parquet().FileStatsShowNulls(col.Type())) {
 		auto column_stats = stats->column_stats.find(field_id.GetFieldIndex());
 		if (column_stats != stats->column_stats.end()) {
 			auto &col_stats = column_stats->second;

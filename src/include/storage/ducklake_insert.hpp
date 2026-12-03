@@ -127,8 +127,6 @@ public:
 	}
 
 	static DuckLakeColumnStats ParseColumnStats(const LogicalType &type, const vector<Value> &stats);
-	static unique_ptr<CopyInfo> GetParquetCopyInfo(const string &file_path, Value field_ids,
-	                                               const string &encryption_key);
 	static DuckLakeCopyOptions GetCopyOptions(ClientContext &context, DuckLakeCopyInput &copy_input);
 	//! The name under which a file stores an internal column, one that no column of the table has
 	static Identifier InternalColumnName(const DuckLakeFieldData &field_data, const Identifier &name);
