@@ -1,4 +1,5 @@
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_puffin.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/map.hpp"
@@ -52,7 +53,7 @@ static DuckLakeDeleteFile WriteDeleteFileInternal(ClientContext &context, InputT
 		                    Value::INTEGER(MultiFileReader::LAST_UPDATED_SEQUENCE_NUMBER_ID));
 	}
 	auto info =
-	    DuckLakeInsert::GetParquetCopyInfo(delete_file_path, Value::STRUCT(std::move(values)), input.encryption_key);
+	    DuckLakeParquetFormat::CreateCopyInfo(delete_file_path, Value::STRUCT(std::move(values)), input.encryption_key);
 
 	// get the actual copy function and bind it
 	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(input.context, "parquet");

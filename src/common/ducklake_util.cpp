@@ -24,9 +24,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "storage/ducklake_catalog.hpp"
-#include "storage/ducklake_scan.hpp"
-#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
-#include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/execution/operator/helper/physical_set.hpp"
 #include "duckdb/main/config.hpp"
@@ -667,68 +665,10 @@ void DuckLakeUtil::SetExtensionSetting(ClientContext &context, const string &nam
 	PhysicalSet::SetExtensionVariable(context, option, SetScope::SESSION, value);
 }
 
-using config_option_parser_t = string (*)(ClientContext &context, const string &option, const Value &val);
-
-static string ParseParquetCompression(ClientContext &, const string &, const Value &val) {
-	auto codec = val.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
-	vector<string> supported_algorithms {"uncompressed", "snappy", "gzip", "zstd", "brotli", "lz4", "lz4_raw"};
-	bool found = false;
-	for (auto &algorithm : supported_algorithms) {
-		if (StringUtil::CIEquals(algorithm, codec)) {
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		auto supported = StringUtil::Join(supported_algorithms, ", ");
-		throw NotImplementedException("Unsupported codec \"%s\" for parquet, supported options are %s", codec,
-		                              supported);
-	}
-	return StringUtil::Lower(codec);
-}
-
-static string ParseParquetVersion(ClientContext &, const string &, const Value &val) {
-	auto version = val.DefaultCastAs(LogicalType::UBIGINT).GetValue<idx_t>();
-	if (version != 1 && version != 2) {
-		throw NotImplementedException("Only Parquet version 1 and 2 are supported");
-	}
-	return "V" + to_string(version);
-}
+using config_option_parser_t = DuckLakeFileFormat::config_option_parser_t;
 
 static string ParseUnsignedInteger(ClientContext &, const string &, const Value &val) {
 	return to_string(val.DefaultCastAs(LogicalType::UBIGINT).GetValue<idx_t>());
-}
-
-static string ParseCompressionLevel(ClientContext &context, const string &, const Value &val) {
-	auto level = val.DefaultCastAs(LogicalType::BIGINT);
-	// the Parquet writer checks the level, which inserts pass to it only for ZSTD
-	CopyInfo info;
-	info.format = "parquet";
-	info.options["compression"].emplace_back("zstd");
-	info.options["compression_level"].push_back(level);
-	CopyFunctionBindInput bind_input(info);
-	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(context, "parquet");
-	copy_fun.function.copy_to_bind(context, bind_input, {Identifier("i")}, {LogicalType::INTEGER});
-	return level.ToString();
-}
-
-static string ParseRowGroupSize(ClientContext &, const string &, const Value &val) {
-	auto row_group_size = val.DefaultCastAs(LogicalType::UBIGINT).GetValue<idx_t>();
-	if (row_group_size == 0) {
-		throw NotImplementedException("Row group size cannot be 0");
-	}
-	return to_string(row_group_size);
-}
-
-static string ParseRowGroupSizeBytes(ClientContext &, const string &, const Value &val) {
-	auto row_group_size_bytes = DBConfig::ParseMemoryLimitOrMaximum(val.ToString());
-	if (row_group_size_bytes == 0) {
-		throw NotImplementedException("Row group size bytes cannot be 0");
-	}
-	if (row_group_size_bytes == NumericLimits<idx_t>::Maximum()) {
-		throw InvalidInputException("Row group size bytes must be a finite size, not \"%s\"", val.ToString());
-	}
-	return to_string(row_group_size_bytes);
 }
 
 static string ParseMemorySize(ClientContext &, const string &, const Value &val) {
@@ -767,12 +707,7 @@ static string ParseSkippedStatsColumns(ClientContext &, const string &, const Va
 
 static const unordered_map<string, config_option_parser_t> &ConfigOptionParsers() {
 	static const unordered_map<string, config_option_parser_t> parsers {
-	    {"parquet_compression", ParseParquetCompression},
-	    {"parquet_version", ParseParquetVersion},
-	    {"parquet_compression_level", ParseCompressionLevel},
 	    {"data_inlining_row_limit", ParseUnsignedInteger},
-	    {"parquet_row_group_size", ParseRowGroupSize},
-	    {"parquet_row_group_size_bytes", ParseRowGroupSizeBytes},
 	    {"target_file_size", ParseMemorySize},
 	    {"require_commit_message", ParseBoolean},
 	    {"hive_file_pattern", ParseBoolean},
@@ -788,19 +723,30 @@ static const unordered_map<string, config_option_parser_t> &ConfigOptionParsers(
 	return parsers;
 }
 
-void DuckLakeUtil::ValidateConfigOptionName(const string &option) {
-	if (!ConfigOptionParsers().count(option)) {
+static config_option_parser_t GetConfigOptionParser(const string &option) {
+	const auto &parsers = ConfigOptionParsers();
+	auto entry = parsers.find(option);
+	if (entry != parsers.end()) {
+		return entry->second;
+	}
+	auto parser = DuckLakeFileFormats::Parquet().GetConfigOptionParser(option);
+	if (!parser) {
 		throw NotImplementedException("Unsupported option %s", option);
 	}
+	return parser;
+}
+
+void DuckLakeUtil::ValidateConfigOptionName(const string &option) {
+	GetConfigOptionParser(option);
 }
 
 string DuckLakeUtil::ParseConfigOptionValue(ClientContext &context, const string &option, const Value &val) {
-	ValidateConfigOptionName(option);
+	auto parser = GetConfigOptionParser(option);
 	// a NULL list of columns clears skip_stats_columns
 	if (val.IsNull() && option != "skip_stats_columns") {
 		throw BinderException("The %s option can't be null.", option.c_str());
 	}
-	return ConfigOptionParsers().at(option)(context, option, val);
+	return parser(context, option, val);
 }
 
 void DuckLakeUtil::ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table) {
