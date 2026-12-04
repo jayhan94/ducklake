@@ -1,9 +1,11 @@
 #include "storage/ducklake_file_format.hpp"
-#include "common/parquet_file_scanner.hpp"
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "storage/ducklake_catalog.hpp"
@@ -94,6 +96,36 @@ DuckLakeFileFormat::config_option_parser_t DuckLakeParquetFormat::GetConfigOptio
 	return entry == parsers.end() ? nullptr : entry->second;
 }
 
+shared_ptr<const TableFunction> DuckLakeParquetFormat::GetScanFunction(DatabaseInstance &instance,
+                                                                       OnEntryNotFound on_not_found) const {
+	ExtensionHelper::TryAutoLoadExtension(instance, "parquet");
+	ExtensionLoader loader(instance, "ducklake");
+	const Identifier scan_name("parquet_scan");
+	if (on_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+		return loader.GetTableFunction(scan_name).functions.GetFunctionByOffset(0);
+	}
+	auto entry = loader.TryGetTableFunction(scan_name);
+	if (!entry) {
+		return nullptr;
+	}
+	return entry->Cast<TableFunctionCatalogEntry>().functions.GetFunctionByOffset(0);
+}
+
+void DuckLakeParquetFormat::AddDirectScanParameters(const DuckLakeFileData &file,
+                                                    named_argument_map_t &parameters) const {
+	// Paths may contain incidental key=value segments.
+	parameters["hive_partitioning"] = Value::BOOLEAN(false);
+	if (!file.encryption_key.empty()) {
+		parameters["encryption_config"] = EncryptionConfig(file.encryption_key);
+	}
+}
+
+Value DuckLakeParquetFormat::EncryptionConfig(const string &encryption_key) {
+	child_list_t<Value> values;
+	values.emplace_back("footer_key_value", Value::BLOB_RAW(encryption_key));
+	return Value::STRUCT(std::move(values));
+}
+
 unique_ptr<CopyInfo> DuckLakeParquetFormat::CreateCopyInfo(const string &file_path, Value field_ids,
                                                            const string &encryption_key) {
 	auto info = make_uniq<CopyInfo>();
@@ -102,7 +134,7 @@ unique_ptr<CopyInfo> DuckLakeParquetFormat::CreateCopyInfo(const string &file_pa
 	info->is_from = false;
 	info->options["field_ids"].push_back(std::move(field_ids));
 	if (!encryption_key.empty()) {
-		info->options["encryption_config"].push_back(ParquetFileScanner::EncryptionConfig(encryption_key));
+		info->options["encryption_config"].push_back(EncryptionConfig(encryption_key));
 	}
 	return info;
 }
