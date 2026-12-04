@@ -111,6 +111,11 @@ shared_ptr<const TableFunction> DuckLakeParquetFormat::GetScanFunction(DatabaseI
 	return entry->Cast<TableFunctionCatalogEntry>().functions.GetFunctionByOffset(0);
 }
 
+void DuckLakeParquetFormat::AddScanParameters(named_argument_map_t &parameters) const {
+	// The column types come from the catalog, so a session setting must not turn BLOB columns into VARCHAR.
+	parameters.insert(Identifier("binary_as_string"), Value::BOOLEAN(false));
+}
+
 void DuckLakeParquetFormat::AddDirectScanParameters(const DuckLakeFileData &file,
                                                     named_argument_map_t &parameters) const {
 	// Paths may contain incidental key=value segments.

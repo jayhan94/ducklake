@@ -33,6 +33,7 @@ DuckLakeFileScanner::DuckLakeFileScanner(ClientContext &context, const DuckLakeF
 	vector<Identifier> input_names;
 	TableFunctionRef empty;
 
+	D_ASSERT(scan_function && scan_function->bind);
 	BoundTableFunction bound_table_function(scan_function);
 	TableFunctionBindInput bind_input(children, named_params, input_types, input_names, nullptr, nullptr,
 	                                  bound_table_function, empty);
@@ -79,8 +80,12 @@ void DuckLakeFileScanner::InitializeScan() {
 	execution_context = make_uniq<ExecutionContext>(context, *thread_context, nullptr);
 
 	TableFunctionInitInput input(bind_data.get(), column_ids, vector<idx_t>(), filters.get());
-	global_state = scan_function->init_global(context, input);
-	local_state = scan_function->init_local(*execution_context, input, global_state.get());
+	if (scan_function->init_global) {
+		global_state = scan_function->init_global(context, input);
+	}
+	if (scan_function->init_local) {
+		local_state = scan_function->init_local(*execution_context, input, global_state.get());
+	}
 
 	initialized = true;
 }

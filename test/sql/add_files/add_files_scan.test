@@ -20,10 +20,10 @@ statement ok
 INSERT INTO ducklake.t VALUES (1, 'managed'), (4, 'managed');
 
 statement ok
-COPY (SELECT 'imported' AS label, id::INTEGER AS id FROM range(2, 4) r(id)) TO '{TEST_DIR}/add_files_scan_input.parquet';
+COPY (SELECT 'imported' AS label, id::INTEGER AS id FROM range(2, 4) r(id)) TO '{DATA_PATH}/add_files_scan_input.parquet';
 
 statement ok
-CALL ducklake_add_data_files('ducklake', 't', '{TEST_DIR}/add_files_scan_input.parquet');
+CALL ducklake_add_data_files('ducklake', 't', '{DATA_PATH}/add_files_scan_input.parquet');
 
 statement ok
 DELETE FROM ducklake.t WHERE id = 3;

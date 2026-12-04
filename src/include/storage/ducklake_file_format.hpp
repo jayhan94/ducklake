@@ -34,6 +34,7 @@ public:
 	virtual config_option_parser_t GetConfigOptionParser(const string &option) const = 0;
 	virtual shared_ptr<const TableFunction> GetScanFunction(DatabaseInstance &instance,
 	                                                        OnEntryNotFound on_not_found) const = 0;
+	virtual void AddScanParameters(named_argument_map_t &parameters) const = 0;
 	virtual void AddDirectScanParameters(const DuckLakeFileData &file, named_argument_map_t &parameters) const = 0;
 	virtual vector<DuckLakeDataFile> AddExternalFiles(ClientContext &context, DuckLakeTransaction &transaction,
 	                                                  const DuckLakeAddDataFilesData &bind_data) const = 0;
@@ -49,6 +50,7 @@ public:
 	config_option_parser_t GetConfigOptionParser(const string &option) const override;
 	shared_ptr<const TableFunction> GetScanFunction(DatabaseInstance &instance,
 	                                                OnEntryNotFound on_not_found) const override;
+	void AddScanParameters(named_argument_map_t &parameters) const override;
 	void AddDirectScanParameters(const DuckLakeFileData &file, named_argument_map_t &parameters) const override;
 	vector<DuckLakeDataFile> AddExternalFiles(ClientContext &context, DuckLakeTransaction &transaction,
 	                                          const DuckLakeAddDataFilesData &bind_data) const override;
