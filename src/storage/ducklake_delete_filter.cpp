@@ -3,13 +3,14 @@
 #include "duckdb/common/file_open_flags.hpp"
 #include "storage/ducklake_deletion_vector.hpp"
 #include "storage/ducklake_puffin.hpp"
-#include "common/parquet_file_scanner.hpp"
+#include "common/ducklake_file_scanner.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "storage/ducklake_file_format.hpp"
 
 namespace duckdb {
 
@@ -144,7 +145,7 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 		return ScanDeletionVectorFile(context, delete_file, snapshot_filter_min, snapshot_filter_max);
 	}
 
-	ParquetFileScanner scanner(context, delete_file, true);
+	DuckLakeFileScanner scanner(context, DuckLakeFileFormats::Parquet(), delete_file, true);
 
 	auto &return_types = scanner.GetTypes();
 	auto &return_names = scanner.GetNames();

@@ -1,4 +1,5 @@
 #include "storage/ducklake_metadata_manager.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_metadata_profile.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/path.hpp"
@@ -8767,11 +8768,12 @@ vector<DuckLakeFileForCleanup> DuckLakeMetadataManager::GetOrphanFilesForCleanup
 		known_files.insert(canonical_path(path));
 	}
 
+	auto data_suffix = SQLString::ToString("." + string(DuckLakeFileFormats::Parquet().GetFileExtension()));
 	auto query = StringUtil::Format(R"(SELECT filename
 FROM read_blob({DATA_PATH} || '**') files
-WHERE (suffix(filename, '.parquet') OR suffix(filename, '.puffin'))
+WHERE (suffix(filename, %s) OR suffix(filename, '.puffin'))
 %s)",
-	                                filter);
+	                                data_suffix, filter);
 	SubstituteCatalogPlaceholders(query);
 	auto res = transaction.ExecuteRaw(query);
 	res->ThrowIfError("Failed to get files scheduled for deletion from DuckLake: ");

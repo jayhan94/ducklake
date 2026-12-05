@@ -34,7 +34,8 @@
 #include "common/ducklake_row_helpers.hpp"
 #include "functions/ducklake_compaction_functions.hpp"
 #include "storage/ducklake_sort_data.hpp"
-#include "common/parquet_file_scanner.hpp"
+#include "common/ducklake_file_scanner.hpp"
+#include "storage/ducklake_file_format.hpp"
 
 namespace duckdb {
 
@@ -93,7 +94,7 @@ static set<PositionWithSnapshot> GetWrittenFileDeletes(ClientContext &context, c
 	file_data.path = file.file_name;
 	file_data.encryption_key = encryption_key;
 	file_data.file_size_bytes = file.file_size_bytes;
-	ParquetFileScanner scanner(context, file_data, true);
+	DuckLakeFileScanner scanner(context, DuckLakeFileFormats::Parquet(), file_data, true);
 	auto &field_data = table.GetFieldData();
 	auto row_id_column =
 	    scanner.FindColumn(DuckLakeInsert::InternalColumnName(field_data, DuckLakeInsert::ROW_ID_COLUMN));

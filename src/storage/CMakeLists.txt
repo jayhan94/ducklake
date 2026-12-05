@@ -6,6 +6,7 @@ add_library(
   ducklake_default_functions.cpp
   ducklake_delete_filter.cpp
   ducklake_field_data.cpp
+  ducklake_file_format.cpp
   ducklake_inline_data.cpp
   ducklake_inlined_data.cpp
   ducklake_inlined_data_reader.cpp

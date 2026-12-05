@@ -1,6 +1,5 @@
 #include "storage/ducklake_catalog.hpp"
 #include "duckdb/catalog/catalog.hpp"
-#include "duckdb/main/config.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -15,7 +14,7 @@
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "common/ducklake_util.hpp"
-#include "common/parquet_file_scanner.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_scan.hpp"
 #include "storage/ducklake_inline_data.hpp"
 #include "storage/ducklake_geo_stats.hpp"
@@ -530,41 +529,11 @@ static void GeneratePartitionExpressions(ClientContext &context, DuckLakeCopyInp
 	}
 }
 
-unique_ptr<CopyInfo> DuckLakeInsert::GetParquetCopyInfo(const string &file_path, Value field_ids,
-                                                        const string &encryption_key) {
-	auto info = make_uniq<CopyInfo>();
-	info->file_path = file_path;
-	info->format = "parquet";
-	info->is_from = false;
-	info->options["field_ids"].push_back(std::move(field_ids));
-	if (!encryption_key.empty()) {
-		info->options["encryption_config"].push_back(ParquetFileScanner::EncryptionConfig(encryption_key));
-	}
-	return info;
-}
-
 DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckLakeCopyInput &copy_input) {
+	const auto &format = DuckLakeFileFormats::Parquet();
+	auto info = format.CreateCopyInfo(copy_input, WrittenFieldIds(*copy_input.field_data, copy_input.virtual_columns));
 	auto &catalog = copy_input.catalog;
-	// generate the field ids to be written by the parquet writer
-	auto info =
-	    GetParquetCopyInfo(copy_input.data_path, WrittenFieldIds(*copy_input.field_data, copy_input.virtual_columns),
-	                       copy_input.encryption_key);
 	DuckLakeOptionScope scope(copy_input.schema_id, copy_input.table_id, &copy_input.table_options);
-	static const pair<const char *, const char *> PARQUET_OPTIONS[] = {
-	    {"parquet_compression", "compression"},
-	    {"parquet_version", "parquet_version"},
-	    {"parquet_compression_level", "compression_level"}};
-	for (auto &option : PARQUET_OPTIONS) {
-		string option_value;
-		if (catalog.TryGetConfigOption(option.first, option_value, scope)) {
-			info->options[option.second].emplace_back(option_value);
-		}
-	}
-	// the writer accepts a compression level only for ZSTD, which a table can override
-	auto compression = info->options.find("compression");
-	if (compression == info->options.end() || !StringUtil::CIEquals(compression->second[0].ToString(), "zstd")) {
-		info->options.erase("compression_level");
-	}
 	string per_thread_output_str;
 	bool per_thread_output = false;
 	if (catalog.TryGetConfigOption("per_thread_output", per_thread_output_str, scope)) {
@@ -572,11 +541,7 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	}
 	idx_t target_file_size = catalog.GetTargetFileSize(context, scope);
 
-	// Always use native parquet geometry for writing
-	info->options["geoparquet_version"].emplace_back("NONE");
-
-	// Get Parquet Copy function
-	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(context, "parquet");
+	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(context, Identifier(info->format));
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	DuckLakeUtil::EnsureDirectoryExists(fs, copy_input.data_path);
@@ -599,21 +564,7 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto &copy = *result.copy;
 	copy.use_tmp_file = false;
 	copy.filename_pattern.SetFilenamePattern("ducklake-{uuidv7}");
-	static constexpr idx_t MINIMUM_WRITE_FILE_SIZE = 4096;
-	copy.file_size_bytes = MaxValue<idx_t>(target_file_size, MINIMUM_WRITE_FILE_SIZE);
-	copy.rotate = true;
-	// the batch copy computes with its sizes as BIGINT, and no row group reaches a larger size
-	static constexpr idx_t MAXIMUM_BATCH_SIZE = NumericLimits<int64_t>::Maximum();
-	copy.batch_size = MinValue<idx_t>(
-	    catalog.GetConfigOption<idx_t>("parquet_row_group_size", scope, DEFAULT_ROW_GROUP_SIZE), MAXIMUM_BATCH_SIZE);
-	string row_group_size_bytes;
-	if (catalog.TryGetConfigOption("parquet_row_group_size_bytes", row_group_size_bytes, scope)) {
-		auto batch_size_bytes = DBConfig::ParseMemoryLimit(row_group_size_bytes + " bytes");
-		if (batch_size_bytes.IsValid()) {
-			batch_size_bytes = MinValue<idx_t>(batch_size_bytes.GetIndex(), MAXIMUM_BATCH_SIZE);
-		}
-		copy.batch_size_bytes = batch_size_bytes;
-	}
+	format.ConfigureCopyToFile(copy_input, target_file_size, copy);
 	if (GetPartitionId(copy_input.partition_data).IsValid()) {
 		copy.partition_output = true;
 		copy.write_empty_file = true;
@@ -622,7 +573,7 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 		copy.write_empty_file = false;
 	}
 	copy.file_path = PhysicalCopyToFile::GetTrimmedPath(context, copy_input.data_path);
-	copy.file_extension = "parquet";
+	copy.file_extension = format.GetFileExtension();
 	copy.overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE;
 	copy.per_thread_output = per_thread_output;
 	copy.write_partition_columns = true;
@@ -825,8 +776,9 @@ PhysicalOperator &DuckLakeVerifyNotNull::Plan(PhysicalPlanGenerator &planner, Du
                                               PhysicalOperator &plan) {
 	auto not_null_fields = table.GetNotNullFields();
 	vector<pair<idx_t, Identifier>> columns;
+	const auto &format = DuckLakeFileFormats::Parquet();
 	for (auto &col : table.GetColumns().Physical()) {
-		if (!FileStatsShowNulls(col.Type()) && not_null_fields.count(col.Name())) {
+		if (!format.FileStatsShowNulls(col.Type()) && not_null_fields.count(col.Name())) {
 			columns.emplace_back(col.Physical().index, col.Name());
 		}
 	}

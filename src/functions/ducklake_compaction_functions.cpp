@@ -748,7 +748,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		copy->preserve_order = PreserveOrderType::DONT_PRESERVE_ORDER;
 	} else {
 		auto &fs = FileSystem::GetFileSystem(context);
-		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, "parquet", 0);
+		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, copy->file_extension, 0);
 		copy->file_size_bytes = optional_idx();
 		copy->rotate = false;
 		copy->preserve_order = PreserveOrderType::PRESERVE_ORDER;

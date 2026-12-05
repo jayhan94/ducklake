@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/database.hpp"
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_multi_file_reader.hpp"
 #include "storage/ducklake_multi_file_list.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -10,14 +11,12 @@
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 
-#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -236,16 +235,10 @@ vector<PartitionStatistics> DuckLakeGetPartitionStats(ClientContext &context, Ge
 }
 
 TableFunction DuckLakeFunctions::GetDuckLakeScanFunction(DatabaseInstance &instance) {
-	// The ducklake_scan function is constructed by grabbing the parquet scan from the Catalog, then injecting the
-	// DuckLakeMultiFileReader into it to create a DuckLake-based multi file read
-	ExtensionHelper::TryAutoLoadExtension(instance, "parquet");
-	ExtensionLoader loader(instance, "ducklake");
-
 	TableFunction function("ducklake_scan", {LogicalType::VARCHAR}, nullptr, nullptr);
-	auto parquet_entry = loader.TryGetTableFunction("parquet_scan");
-	if (parquet_entry) {
-		auto &parquet_scan = parquet_entry->Cast<TableFunctionCatalogEntry>();
-		function = *parquet_scan.functions.GetFunctionByOffset(0);
+	auto format_scan = DuckLakeFileFormats::Parquet().GetScanFunction(instance, OnEntryNotFound::RETURN_NULL);
+	if (format_scan) {
+		function = *format_scan;
 		function.get_multi_file_reader = DuckLakeMultiFileReader::CreateInstance;
 	}
 
