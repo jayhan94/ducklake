@@ -3,11 +3,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "common/ducklake_util.hpp"
-#include "common/parquet_file_scanner.hpp"
+#include "common/ducklake_file_scanner.hpp"
 #include "storage/ducklake_transaction_changes.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_insert.hpp"
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
@@ -1006,7 +1007,7 @@ void DuckLakeFileProcessor::CheckNotNullValues(const ParquetFileMetadata &file_m
 	// without a null count in the footer the column itself is read
 	DuckLakeFileData file;
 	file.path = file_metadata.filepath;
-	ParquetFileScanner scanner(context, file);
+	DuckLakeFileScanner scanner(context, DuckLakeFileFormats::Parquet(), file);
 	auto column_idx = scanner.FindColumn(column.name);
 	if (!column_idx.IsValid()) {
 		throw InternalException("Column %s not found in file \"%s\"", column.name, file.path);
@@ -1273,11 +1274,17 @@ vector<DuckLakeDataFile> DuckLakeFileProcessor::AddFiles(const vector<string> &g
 	return written_files;
 }
 
+vector<DuckLakeDataFile> DuckLakeParquetFormat::AddExternalFiles(ClientContext &context,
+                                                                 DuckLakeTransaction &transaction,
+                                                                 const DuckLakeAddDataFilesData &bind_data) const {
+	DuckLakeFileProcessor processor(transaction, context, bind_data);
+	return processor.AddFiles(bind_data.globs);
+}
+
 static void DuckLakeAddDataFilesExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &bind_data = data_p.bind_data->Cast<DuckLakeAddDataFilesData>();
 	auto &transaction = DuckLakeTransaction::Get(context, bind_data.catalog);
-	DuckLakeFileProcessor processor(transaction, context, bind_data);
-	auto files_to_add = processor.AddFiles(bind_data.globs);
+	auto files_to_add = DuckLakeFileFormats::Parquet().AddExternalFiles(context, transaction, bind_data);
 	transaction.AppendFiles(bind_data.table.GetTableId(), std::move(files_to_add));
 }
 

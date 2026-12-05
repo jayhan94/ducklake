@@ -1,7 +1,7 @@
 //===----------------------------------------------------------------------===//
 //                         DuckDB
 //
-// common/parquet_file_scanner.hpp
+// common/ducklake_file_scanner.hpp
 //
 //
 //===----------------------------------------------------------------------===//
@@ -18,11 +18,14 @@
 
 namespace duckdb {
 
-//! Utility class for scanning parquet files directly
-class ParquetFileScanner {
+class DuckLakeFileFormat;
+
+//! Utility class for scanning a single file directly
+class DuckLakeFileScanner {
 public:
 	//! use_file_metadata avoids a HEAD request
-	ParquetFileScanner(ClientContext &context, const DuckLakeFileData &file, bool use_file_metadata = false);
+	DuckLakeFileScanner(ClientContext &context, const DuckLakeFileFormat &format, const DuckLakeFileData &file,
+	                    bool use_file_metadata = false);
 
 	const vector<LogicalType> &GetTypes() const;
 	const vector<Identifier> &GetNames() const;
@@ -42,11 +45,9 @@ public:
 	//! Scan the next chunk. Returns false when done.
 	bool Scan(DataChunk &chunk);
 
-	static Value EncryptionConfig(const string &encryption_key);
-
 private:
 	ClientContext &context;
-	TableFunction parquet_scan;
+	shared_ptr<const TableFunction> scan_function;
 	unique_ptr<FunctionData> bind_data;
 	vector<LogicalType> return_types;
 	vector<Identifier> return_names;

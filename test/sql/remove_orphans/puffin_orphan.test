@@ -46,6 +46,12 @@ COPY (
     SELECT content FROM read_blob(getvariable('live_puffin'))
 ) TO '{DATA_PATH}/ducklake_puffin_orphan/main/test/orphan-delete.puffin' (FORMAT BLOB)
 
+# Cleanup recognizes the file suffix and leaves unrelated files alone.
+statement ok
+COPY (
+    SELECT content FROM read_blob(getvariable('live_puffin'))
+) TO '{DATA_PATH}/ducklake_puffin_orphan/main/test/unrelated.bin' (FORMAT BLOB)
+
 # The byte-for-byte copied puffin file should be deleted.
 query I
 SELECT count(*)
@@ -62,6 +68,11 @@ FROM glob('{DATA_PATH}/ducklake_puffin_orphan/main/test/*-delete.puffin')
 WHERE ends_with(file, '/orphan-delete.puffin')
 ----
 0
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/ducklake_puffin_orphan/main/test/unrelated.bin')
+----
+1
 
 # The referenced deletion vector remains live and table semantics are unchanged.
 query I
