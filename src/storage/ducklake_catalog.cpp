@@ -1439,9 +1439,10 @@ shared_ptr<const DuckLakeFileFormat> DuckLakeCatalog::GetDataFileFormat(Database
 	return GetDataFileFormat(db, schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions());
 }
 
-shared_ptr<const DuckLakeFileFormat>
-DuckLakeCatalog::ValidateAndPinTableFormat(SchemaIndex schema_id, TableIndex table_id, const ColumnList &columns,
-                                           map<string, string> &table_options) {
+shared_ptr<const DuckLakeFileFormat> DuckLakeCatalog::ValidateAndPinTableFormat(SchemaIndex schema_id,
+                                                                                TableIndex table_id,
+                                                                                const ColumnList &columns,
+                                                                                map<string, string> &table_options) {
 	auto format = GetDataFileFormat(GetDatabase(), schema_id, table_id, &table_options);
 	if (format->GetName() != "parquet" && !table_options.count("data_file_format")) {
 		// pin non-Parquet tables to their creation-time format
