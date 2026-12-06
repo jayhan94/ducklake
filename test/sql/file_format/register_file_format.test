@@ -180,7 +180,7 @@ CREATE TABLE dl.t (id INTEGER) WITH (data_file_format = 'missing_fmt')
 statement error
 INSERT INTO dl.t VALUES (1)
 ----
-Could not load the copy function for "nonexistent_format_copy". Try explicitly loading the nonexistent_format_ext extension
+Could not load the copy function for "nonexistent_format_copy". Try explicitly loading the "nonexistent_format_ext" extension
 
 # Reading fails cleanly with MissingExtensionException naming the extension
 statement error

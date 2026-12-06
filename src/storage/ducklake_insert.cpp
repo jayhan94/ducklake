@@ -370,7 +370,7 @@ CopyFunctionCatalogEntry &DuckLakeFunctions::GetCopyFunction(ClientContext &cont
 	if (!entry) {
 		auto ext = extension_name.empty() ? name.GetIdentifierName() : extension_name;
 		throw MissingExtensionException(
-		    "Could not load the copy function for %s. Try explicitly loading the %s extension", name, ext);
+		    "Could not load the copy function for %s. Try explicitly loading the \"%s\" extension", name, ext);
 	}
 	return *entry;
 }

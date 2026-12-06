@@ -58,7 +58,8 @@ CALL ducklake_delete_orphaned_files('ducklake', cleanup_all => true)
 
 query I
 SELECT count(*)
-FROM glob('{DATA_PATH}/ducklake_custom_format_orphan/main/test/orphan-data.cparq')
+FROM glob('{DATA_PATH}/ducklake_custom_format_orphan/main/test/*-data.cparq')
+WHERE ends_with(file, '/orphan-data.cparq')
 ----
 0
 
