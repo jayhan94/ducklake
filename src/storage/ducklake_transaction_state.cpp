@@ -2819,6 +2819,100 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		if (files.empty()) {
 			return string();
 		}
+		if (!context.SupportsFileVisibilityEvents()) {
+			for (const auto &file : files) {
+				if (!file.format.empty() && !StringUtil::CIEquals(file.format, "parquet")) {
+					throw InvalidInputException(
+					    "Non-Parquet data file format \"%s\" requires a DuckLake 2.0 catalog - attach with "
+					    "AUTOMATIC_MIGRATION set to TRUE to migrate the catalog to a newer version",
+					    file.format);
+				}
+			}
+		} else if (context.query_metadata) {
+			// Verify committed table formats still match written files in case data_file_format changed concurrently.
+			unordered_set<idx_t> created_table_ids;
+			for (const auto &tbl : new_tables_result) {
+				created_table_ids.insert(tbl.id.index);
+			}
+			unordered_map<idx_t, string> written_formats;
+			for (const auto &file : files) {
+				if (created_table_ids.count(file.table_id.index)) {
+					continue;
+				}
+				auto fmt = file.format.empty() ? string("parquet") : StringUtil::Lower(file.format);
+				auto entry = written_formats.find(file.table_id.index);
+				if (entry == written_formats.end()) {
+					written_formats.emplace(file.table_id.index, std::move(fmt));
+				} else if (entry->second != fmt) {
+					throw TransactionException(
+					    "Cannot commit mixed data file formats (\"%s\" and \"%s\") to table %llu", entry->second, fmt,
+					    file.table_id.index);
+				}
+			}
+			if (!written_formats.empty()) {
+				auto meta_res =
+				    context.query_metadata("SELECT scope, scope_id, value FROM {METADATA_CATALOG}.ducklake_metadata "
+				                           "WHERE key = 'data_file_format';");
+				meta_res->ThrowIfError("Failed to verify data_file_format during commit: ");
+				string global_format = "parquet";
+				unordered_map<idx_t, string> schema_formats;
+				unordered_map<idx_t, string> table_formats;
+				for (auto &row : *meta_res) {
+					auto val = StringUtil::Lower(row.GetValue<string>(2));
+					if (row.IsNull(0)) {
+						global_format = std::move(val);
+					} else {
+						auto scope = row.GetValue<string>(0);
+						auto scope_id = row.GetValue<idx_t>(1);
+						if (scope == "table") {
+							table_formats[scope_id] = std::move(val);
+						} else if (scope == "schema") {
+							schema_formats[scope_id] = std::move(val);
+						}
+					}
+				}
+				unordered_map<idx_t, idx_t> table_schemas;
+				if (!schema_formats.empty()) {
+					vector<string> id_list;
+					for (const auto &entry : written_formats) {
+						if (!table_formats.count(entry.first)) {
+							id_list.push_back(to_string(entry.first));
+						}
+					}
+					if (!id_list.empty()) {
+						auto tbl_res = context.query_metadata(StringUtil::Format(
+						    "SELECT DISTINCT table_id, schema_id FROM {METADATA_CATALOG}.ducklake_table "
+						    "WHERE table_id IN (%s);",
+						    StringUtil::Join(id_list, ", ")));
+						tbl_res->ThrowIfError("Failed to look up table schemas for data_file_format verification: ");
+						for (auto &row : *tbl_res) {
+							table_schemas[row.GetValue<idx_t>(0)] = row.GetValue<idx_t>(1);
+						}
+					}
+				}
+				for (const auto &entry : written_formats) {
+					string expected = global_format;
+					auto tbl_it = table_formats.find(entry.first);
+					if (tbl_it != table_formats.end()) {
+						expected = tbl_it->second;
+					} else {
+						auto sch_id_it = table_schemas.find(entry.first);
+						if (sch_id_it != table_schemas.end()) {
+							auto sch_it = schema_formats.find(sch_id_it->second);
+							if (sch_it != schema_formats.end()) {
+								expected = sch_it->second;
+							}
+						}
+					}
+					if (entry.second != expected) {
+						throw TransactionException(
+						    "Transaction conflict - data_file_format for table %llu changed concurrently (expected "
+						    "\"%s\", wrote \"%s\")",
+						    entry.first, expected, entry.second);
+					}
+				}
+			}
+		}
 		if (context.try_append_data_files && context.try_append_data_files(commit_snapshot, files, new_tables_result)) {
 			// fast-path: files were written directly via Appender, skip SQL emission
 			return string();

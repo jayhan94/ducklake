@@ -513,6 +513,9 @@ OpenFileInfo DuckLakeMultiFileList::GetFile(idx_t i) const {
 		if (file_entry.mapping_id.IsValid()) {
 			extended_info->options["mapping_id"] = Value::UBIGINT(file_entry.mapping_id.index);
 		}
+		if (!file.data_format.empty() && !StringUtil::CIEquals(file.data_format, "parquet")) {
+			extended_info->options["file_format"] = Value(file.data_format);
+		}
 	}
 	result.extended_info = std::move(extended_info);
 	return result;
@@ -546,6 +549,7 @@ static DuckLakeFileData GetFileData(const DuckLakeDataFile &file) {
 	result.encryption_key = file.encryption_key;
 	result.file_size_bytes = file.file_size_bytes;
 	result.footer_size = file.footer_size;
+	result.data_format = file.format.empty() ? "parquet" : file.format;
 	return result;
 }
 

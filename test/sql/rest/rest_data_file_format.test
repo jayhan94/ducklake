@@ -1,0 +1,57 @@
+# name: test/sql/rest/rest_data_file_format.test
+# description: Registered data_file_format round-trips through the DuckLake REST API (JSON commit and Arrow file lists)
+# group: [rest]
+
+include test/template/rest_setup.test_template
+
+statement ok rest_db:rest_server_con
+CALL ducklake_register_file_format('cparq', '{
+    "extension": "parquet",
+    "file_extension": "cparq",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true
+}')
+
+statement ok
+CALL ducklake_register_file_format('cparq', '{
+    "extension": "parquet",
+    "file_extension": "cparq",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true
+}')
+
+statement ok
+ATTACH 'ducklake:rest:{rest_server}' AS dl (DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.c_tbl (id BIGINT, label VARCHAR) WITH (data_file_format = 'cparq')
+
+statement ok
+INSERT INTO dl.c_tbl VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+DELETE FROM dl.c_tbl WHERE id = 2
+
+query IT
+SELECT id, label FROM dl.c_tbl ORDER BY id
+----
+1	a
+3	c
+
+query IT rest_db:rest_server_con
+SELECT id, label FROM rest_lake.c_tbl ORDER BY id
+----
+1	a
+3	c
+
+query TT rest_db:rest_server_con
+SELECT DISTINCT file_format, ends_with(f.path, '.cparq')
+FROM "__ducklake_metadata_rest_lake".ducklake_data_file f
+JOIN "__ducklake_metadata_rest_lake".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'c_tbl'
+----
+cparq	true

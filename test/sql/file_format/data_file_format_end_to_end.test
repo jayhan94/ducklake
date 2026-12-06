@@ -1,0 +1,544 @@
+# name: test/sql/file_format/data_file_format_end_to_end.test
+# description: End-to-end DML, options, type checks, compaction, flush, time travel, and mutability with a registered format
+# group: [file_format]
+
+require ducklake
+
+require parquet
+
+statement ok
+CALL ducklake_register_file_format('cparq', '{
+    "extension": "parquet",
+    "file_extension": "cparq",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true,
+    "scan_parameters": {"binary_as_string": false},
+    "direct_scan_parameters": {"hive_partitioning": false},
+    "copy_options": {"geoparquet_version": "NONE", "compression": "zstd"},
+    "stats_show_nulls": {"supported": true, "exclude_nested": true, "exclude_types": ["INTEGER"]},
+    "unsupported_types": ["INTERVAL"],
+    "table_options": {
+        "cparq_compression": {
+            "copy_option": "compression",
+            "type": "VARCHAR",
+            "allowed_values": ["uncompressed", "snappy", "zstd"]
+        },
+        "cparq_compression_level": {
+            "copy_option": "compression_level",
+            "type": "BIGINT"
+        },
+        "cparq_write_bloom": {
+            "copy_option": "write_bloom_filter",
+            "type": "BOOLEAN"
+        },
+        "cparq_bloom_fp": {
+            "copy_option": "bloom_filter_false_positive_ratio",
+            "type": "DOUBLE"
+        },
+        "cparq_row_group_size": {
+            "copy_option": "row_group_size",
+            "type": "UBIGINT"
+        },
+        "cparq_version": {
+            "copy_option": "parquet_version",
+            "type": "VARCHAR",
+            "allowed_values": ["V1", "V2"]
+        }
+    }
+}')
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/data_file_format_e2e.db' AS dl (DATA_PATH '{TEST_DIR}/data_file_format_e2e_data', DATA_INLINING_ROW_LIMIT 0)
+
+# Unregistered format is rejected at CREATE TABLE
+statement error
+CREATE TABLE dl.bad_fmt (id INTEGER) WITH (data_file_format = 'no_such_format')
+----
+Unsupported data file format: no_such_format
+
+# Unsupported type rejected at CREATE TABLE (top-level and nested)
+statement error
+CREATE TABLE dl.bad_type (d INTERVAL) WITH (data_file_format = 'cparq')
+----
+Data file format "cparq" does not support type INTERVAL
+
+statement error
+CREATE TABLE dl.bad_nested_type (s STRUCT(d INTERVAL)) WITH (data_file_format = 'cparq')
+----
+Data file format "cparq" does not support type INTERVAL
+
+# Unsupported type rejected at CTAS before writing files
+statement error
+CREATE TABLE dl.bad_ctas WITH (data_file_format = 'cparq') AS SELECT INTERVAL 1 DAY AS d
+----
+Data file format "cparq" does not support type INTERVAL
+
+# Format-prefixed table option validation
+statement error
+CREATE TABLE dl.bad_opt (id INTEGER) WITH (data_file_format = 'cparq', cparq_compression = 'invalid_codec')
+----
+Unsupported value "invalid_codec" for option "cparq_compression"
+
+# Create a Parquet table and a registered-format table in the same catalog
+statement ok
+CREATE TABLE dl.p_tbl (id BIGINT, label VARCHAR) WITH (data_file_format = 'parquet')
+
+statement ok
+CREATE TABLE dl.c_tbl (id BIGINT NOT NULL, val INTEGER NOT NULL, name VARCHAR)
+WITH (data_file_format = 'cparq', cparq_compression = 'snappy', cparq_row_group_size = 1024, cparq_version = 'v2')
+
+# Verify ducklake_options reports data_file_format and preserves canonical allowed_values casing
+query TT
+SELECT option_name, value
+FROM ducklake_options('dl')
+WHERE option_name IN ('data_file_format', 'cparq_compression', 'cparq_row_group_size', 'cparq_version')
+ORDER BY option_name, value
+----
+cparq_compression	snappy
+cparq_row_group_size	1024
+cparq_version	V2
+data_file_format	cparq
+data_file_format	parquet
+
+# Unsupported type rejected on ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE
+statement error
+ALTER TABLE dl.c_tbl ADD COLUMN dur INTERVAL
+----
+Data file format "cparq" does not support type INTERVAL
+
+# NOT NULL verification on column excluded from stats_show_nulls (INTEGER) triggers DuckLakeVerifyNotNull
+statement error
+INSERT INTO dl.c_tbl VALUES (1, NULL, 'bad')
+----
+NOT NULL constraint failed
+
+# Insert, update, delete, and verify metadata records file_format = 'cparq' and .cparq files on disk
+statement ok
+INSERT INTO dl.p_tbl VALUES (1, 'one'), (2, 'two')
+
+statement ok
+INSERT INTO dl.c_tbl VALUES (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+INSERT INTO dl.c_tbl VALUES (3, 30, 'c')
+
+query TT
+SELECT DISTINCT file_format, ends_with(f.path, '.cparq')
+FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'c_tbl'
+----
+cparq	true
+
+# Coexistence: join Parquet and cparq tables freely
+query IIT
+SELECT p.id, c.val, p.label
+FROM dl.p_tbl p
+JOIN dl.c_tbl c ON p.id = c.id
+ORDER BY p.id
+----
+1	10	one
+2	20	two
+
+# UPDATE and DELETE
+statement ok
+SET VARIABLE snap_before_dml = (SELECT max(snapshot_id) FROM ducklake_snapshots('dl'))
+
+statement ok
+UPDATE dl.c_tbl SET val = 25, name = 'b2' WHERE id = 2
+
+statement ok
+DELETE FROM dl.c_tbl WHERE id = 1
+
+query IIT
+SELECT id, val, name FROM dl.c_tbl ORDER BY id
+----
+2	25	b2
+3	30	c
+
+# Time travel and change feeds
+query I
+SELECT count(*) FROM dl.c_tbl AT (VERSION => getvariable('snap_before_dml'))
+----
+3
+
+statement ok
+SET VARIABLE snap_after_dml = (SELECT max(snapshot_id) FROM ducklake_snapshots('dl'))
+
+query IT
+SELECT id, change_type
+FROM ducklake_table_changes('dl', 'main', 'c_tbl', 0, getvariable('snap_after_dml'))
+WHERE id = 1
+ORDER BY snapshot_id, change_type
+----
+1	insert
+1	delete
+
+# ALTER TABLE SET NOT NULL fallback scan works on cparq table
+statement ok
+ALTER TABLE dl.c_tbl ALTER COLUMN name SET NOT NULL
+
+# Table macro referencing cparq table exercises DuckLakeScanSerialize / Deserialize
+statement ok
+CREATE MACRO dl.read_c_tbl() AS TABLE SELECT id, val FROM dl.c_tbl ORDER BY id
+
+query II
+FROM dl.read_c_tbl()
+----
+2	25
+3	30
+
+# Compaction (merge_adjacent_files and rewrite_data_files) preserves file_format = 'cparq' and .cparq extension
+statement ok
+INSERT INTO dl.c_tbl VALUES (4, 40, 'd')
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'c_tbl')
+
+statement ok
+DELETE FROM dl.c_tbl WHERE id = 4
+
+statement ok
+CALL ducklake_rewrite_data_files('dl', 'c_tbl', delete_threshold => 0)
+
+query TT
+SELECT DISTINCT file_format, ends_with(f.path, '.cparq')
+FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'c_tbl'
+----
+cparq	true
+
+query IIT
+SELECT id, val, name FROM dl.c_tbl ORDER BY id
+----
+2	25	b2
+3	30	c
+
+# Inlined data flush + deletes exercises GetWrittenFileDeletes on cparq files
+statement ok
+CREATE TABLE dl.inlined_c (id INTEGER, v VARCHAR) WITH (data_file_format = 'cparq', data_inlining_row_limit = 100)
+
+statement ok
+INSERT INTO dl.inlined_c VALUES (1, 'x'), (2, 'y'), (3, 'z')
+
+statement ok
+DELETE FROM dl.inlined_c WHERE id = 2
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'inlined_c')
+
+query IT
+SELECT id, v FROM dl.inlined_c ORDER BY id
+----
+1	x
+3	z
+
+query TT
+SELECT DISTINCT file_format, ends_with(f.path, '.cparq')
+FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'inlined_c'
+----
+cparq	true
+
+# CTAS with data_file_format
+statement ok
+CREATE TABLE dl.ctas_c WITH (data_file_format = 'cparq') AS SELECT i AS id FROM range(5) t(i)
+
+query I
+SELECT sum(id) FROM dl.ctas_c
+----
+10
+
+# Format mutability: empty table can change format, populated table cannot
+statement ok
+CREATE TABLE dl.empty_tbl (id INTEGER)
+
+statement ok
+ALTER TABLE dl.empty_tbl SET (data_file_format = 'cparq')
+
+statement ok
+ALTER TABLE dl.empty_tbl RESET (data_file_format)
+
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq', table_name => 'empty_tbl')
+
+statement ok
+INSERT INTO dl.empty_tbl VALUES (7)
+
+statement error
+ALTER TABLE dl.empty_tbl SET (data_file_format = 'parquet')
+----
+Cannot change data_file_format on table "empty_tbl" because it already contains data files
+
+statement error
+ALTER TABLE dl.empty_tbl RESET (data_file_format)
+----
+Cannot change data_file_format on table "empty_tbl" because it already contains data files
+
+statement error
+CALL ducklake_set_option('dl', 'data_file_format', 'parquet', table_name => 'empty_tbl')
+----
+Cannot change data_file_format on table "empty_tbl" because it already contains data files
+
+# Resetting format-specific table option works
+statement ok
+ALTER TABLE dl.c_tbl RESET (cparq_compression)
+
+# Schema-scoped data_file_format pins newly created tables to cparq
+statement ok
+CREATE SCHEMA dl.vschema
+
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq', schema => 'vschema')
+
+statement ok
+CREATE TABLE dl.vschema.auto_c (id INTEGER)
+
+statement ok
+INSERT INTO dl.vschema.auto_c VALUES (99)
+
+query TT
+SELECT DISTINCT file_format, ends_with(f.path, '.cparq')
+FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'auto_c'
+----
+cparq	true
+
+# Global data_file_format succeeds when all existing populated tables have explicit table-level data_file_format
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq')
+
+# Resetting table-level data_file_format is still rejected on populated tables even when global format matches
+statement error
+ALTER TABLE dl.c_tbl RESET (data_file_format)
+----
+Cannot change data_file_format on table "c_tbl" because it already contains data files
+
+# Deleting all rows does not allow changing format while historical data files remain for time travel
+statement ok
+CREATE TABLE dl.del_tbl (id INTEGER) WITH (data_file_format = 'cparq')
+
+statement ok
+INSERT INTO dl.del_tbl VALUES (10)
+
+statement ok
+SET VARIABLE snap_del_before = (SELECT max(snapshot_id) FROM ducklake_snapshots('dl'))
+
+statement ok
+DELETE FROM dl.del_tbl
+
+statement error
+ALTER TABLE dl.del_tbl SET (data_file_format = 'parquet')
+----
+Cannot change data_file_format on table "del_tbl" because it already contains data files
+
+query I
+SELECT id FROM dl.del_tbl AT (VERSION => getvariable('snap_del_before'))
+----
+10
+
+# BOOLEAN, BIGINT, and DOUBLE registered table_options round-trip cleanly into COPY
+statement ok
+CREATE TABLE dl.typed_opts_tbl (id INTEGER, label VARCHAR)
+WITH (data_file_format = 'cparq', cparq_compression_level = 3, cparq_write_bloom = true, cparq_bloom_fp = 0.05)
+
+statement ok
+INSERT INTO dl.typed_opts_tbl VALUES (1, 'ok')
+
+query IT
+SELECT id, label FROM dl.typed_opts_tbl
+----
+1	ok
+
+# Rewritten files still block format change even after earlier insertion snapshots expire
+statement ok
+CREATE TABLE dl.rewrite_exp (id INTEGER) WITH (data_file_format = 'cparq')
+
+statement ok
+INSERT INTO dl.rewrite_exp VALUES (1), (2)
+
+statement ok
+DELETE FROM dl.rewrite_exp WHERE id = 2
+
+statement ok
+CALL ducklake_rewrite_data_files('dl', 'rewrite_exp', delete_threshold => 0)
+
+statement ok
+CALL ducklake_expire_snapshots('dl', older_than => TIMESTAMPTZ '2999-01-01 00:00:00+00')
+
+statement error
+ALTER TABLE dl.rewrite_exp SET (data_file_format = 'parquet')
+----
+Cannot change data_file_format on table "rewrite_exp" because it already contains data files
+
+query I
+SELECT id FROM dl.rewrite_exp
+----
+1
+
+# Concurrent format change while another transaction has uncommitted writes causes a commit conflict
+statement ok
+CREATE TABLE dl.race_tbl (id INTEGER) WITH (data_file_format = 'parquet')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO dl.race_tbl VALUES (1)
+
+statement ok con2
+ALTER TABLE dl.race_tbl SET (data_file_format = 'cparq')
+
+statement error con1
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+statement ok
+CREATE TABLE dl.global_c (id INTEGER)
+
+statement ok
+INSERT INTO dl.global_c VALUES (123)
+
+query I
+SELECT * FROM dl.global_c
+----
+123
+
+# Partitioned and sorted tables with registered format
+statement ok
+CREATE TABLE dl.part_sorted (p VARCHAR, k INTEGER, v VARCHAR)
+PARTITIONED BY (p)
+SORTED BY (k)
+WITH (data_file_format = 'cparq')
+
+statement ok
+INSERT INTO dl.part_sorted VALUES ('a', 1, 'v1'), ('a', 3, 'v3'), ('b', 2, 'v2')
+
+query TIT
+SELECT p, k, v FROM dl.part_sorted WHERE p = 'a' ORDER BY k
+----
+a	1	v1
+a	3	v3
+
+# Global data_file_format change is rejected when a populated table has no explicit table override
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'parquet')
+
+statement ok
+CREATE TABLE dl.default_parquet_tbl (id INTEGER)
+
+statement ok
+INSERT INTO dl.default_parquet_tbl VALUES (1)
+
+statement error
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq')
+----
+Cannot change data_file_format on table "default_parquet_tbl" because it already contains data files
+
+# Mixed-format metadata row in a single table scan is rejected cleanly
+statement ok
+UPDATE "__ducklake_metadata_dl".ducklake_data_file
+SET file_format = 'parquet'
+WHERE table_id = (SELECT table_id FROM "__ducklake_metadata_dl".ducklake_table WHERE table_name = 'empty_tbl')
+
+statement error
+SELECT * FROM dl.empty_tbl
+----
+Mixed data file formats in a single table scan are not supported
+
+# Format with supports_file_rotation = false (default): unpartitioned insert, CTAS, update, sorted, per_thread_output, flush, and compaction
+statement ok
+CALL ducklake_register_file_format('cparq_norot', '{
+    "extension": "parquet",
+    "file_extension": "cnr",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids"
+}')
+
+statement ok
+CREATE TABLE dl.norot_tbl (id INTEGER, v VARCHAR) WITH (data_file_format = 'cparq_norot')
+
+statement ok
+INSERT INTO dl.norot_tbl VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO dl.norot_tbl VALUES (3, 'c')
+
+statement ok
+UPDATE dl.norot_tbl SET v = 'b2' WHERE id = 2
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'norot_tbl')
+
+statement ok
+DELETE FROM dl.norot_tbl WHERE id = 3
+
+statement ok
+CALL ducklake_rewrite_data_files('dl', 'norot_tbl', delete_threshold => 0)
+
+query IT
+SELECT id, v FROM dl.norot_tbl ORDER BY id
+----
+1	a
+2	b2
+
+query TT
+SELECT DISTINCT file_format, ends_with(f.path, '.cnr')
+FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'norot_tbl'
+----
+cparq_norot	true
+
+statement ok
+CREATE TABLE dl.norot_ctas WITH (data_file_format = 'cparq_norot') AS SELECT i AS id FROM range(4) t(i)
+
+query I
+SELECT sum(id) FROM dl.norot_ctas
+----
+6
+
+statement ok
+CREATE TABLE dl.norot_sorted (k INTEGER, v VARCHAR) SORTED BY (k) WITH (data_file_format = 'cparq_norot')
+
+statement ok
+INSERT INTO dl.norot_sorted VALUES (3, 'c'), (1, 'a'), (2, 'b')
+
+query IT
+SELECT k, v FROM dl.norot_sorted ORDER BY k
+----
+1	a
+2	b
+3	c
+
+statement ok
+CREATE TABLE dl.norot_pt (id INTEGER) WITH (data_file_format = 'cparq_norot', per_thread_output = true)
+
+statement ok
+INSERT INTO dl.norot_pt VALUES (10), (20)
+
+query I
+SELECT sum(id) FROM dl.norot_pt
+----
+30
+
+statement ok
+CREATE TABLE dl.norot_inlined (id INTEGER) WITH (data_file_format = 'cparq_norot', data_inlining_row_limit = 100)
+
+statement ok
+INSERT INTO dl.norot_inlined VALUES (5), (6)
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'norot_inlined')
+
+query I
+SELECT sum(id) FROM dl.norot_inlined
+----
+11

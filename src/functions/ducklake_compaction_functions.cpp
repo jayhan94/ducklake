@@ -86,11 +86,12 @@ PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, 
 		}
 		transaction.ReleaseMetadataTransaction();
 	}
-	if (ordered_input) {
+	if (ordered_input && child.type == PhysicalOperatorType::COPY_TO_FILE) {
 		DuckLakeInsert::PreserveSortedOrder(child.Cast<PhysicalCopyToFile>());
 	}
 	return planner.Make<DuckLakeCompaction>(types, table, std::move(source_files), std::move(encryption_key),
-	                                        partition_id, std::move(partition_values), row_id_start, child, type);
+	                                        partition_id, std::move(partition_values), row_id_start, child, type,
+	                                        std::move(file_format));
 }
 
 //===--------------------------------------------------------------------===//
@@ -100,10 +101,11 @@ DuckLakeCompaction::DuckLakeCompaction(PhysicalPlan &physical_plan, const vector
                                        DuckLakeTableEntry &table, vector<DuckLakeCompactionFileEntry> source_files_p,
                                        string encryption_key_p, optional_idx partition_id,
                                        vector<Value> partition_values_p, optional_idx row_id_start,
-                                       PhysicalOperator &child, CompactionType type)
+                                       PhysicalOperator &child, CompactionType type, string file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       source_files(std::move(source_files_p)), encryption_key(std::move(encryption_key_p)), partition_id(partition_id),
-      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type) {
+      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type),
+      file_format(std::move(file_format_p)) {
 	children.push_back(child);
 }
 
@@ -138,7 +140,7 @@ unique_ptr<GlobalSinkState> DuckLakeCompaction::GetGlobalSinkState(ClientContext
 
 SinkResultType DuckLakeCompaction::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
-	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id);
+	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, false, file_format);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -744,16 +746,24 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	// adjacent files are merged into one file that starts at the first file's row_id_start
 	bool merge_in_order = type == CompactionType::MERGE_ADJACENT_TABLES && files_are_adjacent;
 	copy->table_index = binder.GenerateTableIndex();
+	bool was_directory = copy->rotate || copy->partition_output || copy->per_thread_output;
+	copy->per_thread_output = false;
+	copy->write_empty_file = copy->partition_output;
 	if (!merge_in_order) {
 		copy->preserve_order = PreserveOrderType::DONT_PRESERVE_ORDER;
+		if (!copy->rotate && !copy->partition_output && was_directory) {
+			auto &fs = FileSystem::GetFileSystem(context);
+			copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, copy->file_extension, 0);
+		}
 	} else {
-		auto &fs = FileSystem::GetFileSystem(context);
-		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, copy->file_extension, 0);
+		if (was_directory) {
+			auto &fs = FileSystem::GetFileSystem(context);
+			copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, copy->file_extension, 0);
+		}
 		copy->file_size_bytes = optional_idx();
 		copy->rotate = false;
 		copy->preserve_order = PreserveOrderType::PRESERVE_ORDER;
 	}
-	copy->per_thread_output = false;
 	copy->children.push_back(std::move(root));
 
 	optional_idx target_row_id_start;
@@ -764,7 +774,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction = make_uniq<DuckLakeLogicalCompaction>(
 	    binder.GenerateTableIndex(), table, std::move(actionable_source_files), std::move(copy_input.encryption_key),
-	    partition_id, std::move(partition_values), target_row_id_start, type);
+	    partition_id, std::move(partition_values), target_row_id_start, type, std::move(copy_input.file_format));
 	compaction->ordered_input = sort_applied && !merge_in_order;
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);

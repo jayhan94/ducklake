@@ -1065,9 +1065,17 @@ bool DuckLakeTransaction::HasNewNameMaps() const {
 }
 
 bool DuckLakeTransaction::ChangesMadeBesidesExpiry() const {
+	bool changed_data_file_format = false;
+	for (const auto &change : config_option_undo) {
+		if (change.option.option.key == "data_file_format") {
+			changed_data_file_format = true;
+			break;
+		}
+	}
 	return state->SchemaChangesMade() || state->local_changes.HasChanges() || !state->dropped_files.empty() ||
 	       HasNewNameMaps() || !state->new_snapshot_tags.empty() || !state->dropped_snapshot_tags.empty() ||
-	       !state->new_branches.empty() || !state->dropped_branches.empty() || metadata_manager->HasPendingChanges();
+	       !state->new_branches.empty() || !state->dropped_branches.empty() || metadata_manager->HasPendingChanges() ||
+	       changed_data_file_format;
 }
 
 bool DuckLakeTransaction::ExpiresSnapshotsOnCommit() const {
@@ -1488,6 +1496,7 @@ DuckLakeFileInfo DuckLakeTransaction::BuildDataFileInfo(const DuckLakeDataFile &
 	data_file.id = DataFileIndex(commit_state.TakeFileId());
 	data_file.table_id = table_id;
 	data_file.file_name = file.file_name;
+	data_file.format = file.format.empty() ? "parquet" : StringUtil::Lower(file.format);
 	data_file.row_count = file.row_count;
 	data_file.file_size_bytes = file.file_size_bytes;
 	data_file.footer_size = file.footer_size;

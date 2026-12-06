@@ -34,6 +34,7 @@ namespace duckdb {
 class DuckLakeRESTClient;
 struct CreateMacroInfo;
 struct DuckLakeMacroInfo;
+class DuckLakeFileFormat;
 struct DuckLakeCopyInput;
 struct DuckLakeMetadataProfile;
 struct DuckLakeGlobalStatsInfo;
@@ -355,6 +356,17 @@ public:
 	void SetEncryption(DuckLakeEncryption encryption);
 	//! Generate an encryption key for writing (or empty if encryption is disabled)
 	string GenerateEncryptionKey(ClientContext &context) const;
+	void CheckDataFileFormatEncryption(const DuckLakeFileFormat &format) const;
+
+	string GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
+	                             optional_ptr<const map<string, string>> table_options = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat>
+	GetDataFileFormat(DatabaseInstance &db, SchemaIndex schema_id, TableIndex table_id,
+	                  optional_ptr<const map<string, string>> table_options = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat> GetDataFileFormat(DatabaseInstance &db, const DuckLakeTableEntry &table) const;
+	shared_ptr<const DuckLakeFileFormat> ValidateAndPinTableFormat(SchemaIndex schema_id, TableIndex table_id,
+	                                                               const ColumnList &columns,
+	                                                               map<string, string> &table_options);
 
 	//! The resolved DuckLake spec version of the attached catalog
 	DuckLakeVersion GetDuckLakeVersion() const {
@@ -383,6 +395,9 @@ public:
 	//! Whether the catalog rows keep their birth and end in companion tables, the layout of 2.0
 	bool SupportsRowVisibility() const {
 		return duckdb::SupportsRowVisibility(ducklake_version);
+	}
+	bool SupportsCustomDataFileFormats() const {
+		return ducklake_version >= DuckLakeVersion::V2_0_DEV1;
 	}
 	//! Whether an expiry commits a snapshot whose changes list the expired snapshots
 	bool RecordsExpiredSnapshots() const {

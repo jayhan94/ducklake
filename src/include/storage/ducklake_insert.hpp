@@ -85,12 +85,12 @@ class DuckLakeInsert : public PhysicalOperator {
 public:
 	//! INSERT INTO an existing table.
 	DuckLakeInsert(PhysicalPlan &physical_plan, const vector<LogicalType> &types, DuckLakeTableEntry &table,
-	               optional_idx partition_id, string encryption_key);
+	               optional_idx partition_id, string encryption_key, string file_format = "parquet");
 	//! CREATE TABLE AS: table created in GetGlobalSinkState; inline partition/sort specs prebuilt for the write.
 	DuckLakeInsert(PhysicalPlan &physical_plan, const vector<LogicalType> &types, SchemaCatalogEntry &schema,
 	               unique_ptr<BoundCreateTableInfo> info, string table_uuid, string table_data_path,
 	               unique_ptr<DuckLakePartition> ctas_partition_data, unique_ptr<DuckLakeSort> ctas_sort_data,
-	               map<string, string> ctas_table_options, string encryption_key);
+	               map<string, string> ctas_table_options, string encryption_key, string file_format = "parquet");
 
 	//! The table to insert into (only set for INSERT INTO; nullptr for CTAS until GetGlobalSinkState resolves)
 	optional_ptr<DuckLakeTableEntry> table;
@@ -110,8 +110,10 @@ public:
 	map<string, string> ctas_table_options;
 	//! The partition id we are writing into (if any)
 	optional_idx partition_id;
-	//! The encryption key used for writing the Parquet files
+	//! The encryption key used for writing the data files
 	string encryption_key;
+	//! The data file format name written by this operator
+	string file_format;
 	//! Whether the rows to insert depend on the rows of the table, like the NOT MATCHED rows of a MERGE
 	bool reads_table = false;
 	//! Whether the sort keys depend on the session, like getvariable()
@@ -143,10 +145,12 @@ public:
 	//! Makes the copy write sorted input in order, even when it rotates files
 	static void PreserveSortedOrder(PhysicalCopyToFile &physical_copy);
 	static PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
-	                                    DuckLakeTableEntry &table, string encryption_key);
+	                                    DuckLakeTableEntry &table, string encryption_key,
+	                                    string file_format = "parquet");
 	static void RemoveEmptyFiles(ClientContext &context, DuckLakeInsertGlobalState &gstate);
 	static void AddWrittenFiles(DuckLakeInsertGlobalState &gstate, DataChunk &chunk, const string &encryption_key,
-	                            optional_idx partition_id, bool set_snapshot_id = false);
+	                            optional_idx partition_id, bool set_snapshot_id = false,
+	                            const string &file_format = "parquet");
 
 	static const DuckLakeFieldId &GetTopLevelColumn(DuckLakeCopyInput &copy_input, FieldIndex field_id,
 	                                                optional_idx &index);
@@ -191,6 +195,7 @@ struct DuckLakeCopyInput {
 	const ColumnList &columns;
 	const string data_path;
 	string encryption_key;
+	string file_format = "parquet";
 	SchemaIndex schema_id;
 	TableIndex table_id;
 	InsertVirtualColumns virtual_columns = InsertVirtualColumns::NONE;

@@ -235,8 +235,13 @@ vector<PartitionStatistics> DuckLakeGetPartitionStats(ClientContext &context, Ge
 }
 
 TableFunction DuckLakeFunctions::GetDuckLakeScanFunction(DatabaseInstance &instance) {
+	return GetDuckLakeScanFunction(instance, DuckLakeFileFormats::Parquet(), OnEntryNotFound::RETURN_NULL);
+}
+
+TableFunction DuckLakeFunctions::GetDuckLakeScanFunction(DatabaseInstance &instance, const DuckLakeFileFormat &format,
+                                                         OnEntryNotFound on_not_found) {
 	TableFunction function("ducklake_scan", {LogicalType::VARCHAR}, nullptr, nullptr);
-	auto format_scan = DuckLakeFileFormats::Parquet().GetScanFunction(instance, OnEntryNotFound::RETURN_NULL);
+	auto format_scan = format.GetScanFunction(instance, on_not_found);
 	if (format_scan) {
 		function = *format_scan;
 		function.get_multi_file_reader = DuckLakeMultiFileReader::CreateInstance;
@@ -336,14 +341,6 @@ unique_ptr<FunctionData> DuckLakeScanDeserialize(Deserializer &deserializer, Bou
 	}
 	auto include_local_changes = deserializer.ReadPropertyWithExplicitDefault<bool>(108, "include_local_changes", true);
 
-	// If ducklake_scan was registered before parquet was loaded, we set it now
-	if (!function.bind) {
-		function = BoundTableFunction(DuckLakeFunctions::GetDuckLakeScanFunction(*context.db));
-		if (!function.bind) {
-			throw InvalidInputException("ducklake_scan requires the parquet extension to be loaded");
-		}
-	}
-
 	// Look up the DuckLake catalog and table
 	auto &catalog = Catalog::GetCatalog(context, catalog_name);
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
@@ -356,13 +353,25 @@ unique_ptr<FunctionData> DuckLakeScanDeserialize(Deserializer &deserializer, Bou
 	EntryLookupInfo table_lookup(CatalogType::TABLE_ENTRY, qualified_name, at_clause.get(), QueryErrorContext());
 	auto &table_entry = Catalog::GetEntry(context, table_lookup).Cast<DuckLakeTableEntry>();
 
+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
+	auto format = ducklake_catalog.GetDataFileFormat(*context.db, table_entry);
+	if (!function.bind || format->GetName() != "parquet") {
+		auto on_not_found =
+		    format->GetName() == "parquet" ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
+		function = BoundTableFunction(DuckLakeFunctions::GetDuckLakeScanFunction(*context.db, *format, on_not_found));
+		if (!function.bind) {
+			throw InvalidInputException("ducklake_scan requires the parquet extension to be loaded");
+		}
+	}
+
 	function.function_info = DuckLakeFunctionInfo::Create(table_entry, transaction, snapshot);
 	auto &func_info = function.function_info->Cast<DuckLakeFunctionInfo>();
 	func_info.scan_type = scan_type;
 	func_info.start_snapshot = std::move(start_snapshot);
 	func_info.include_local_changes = include_local_changes;
+	func_info.file_format = format;
 
-	return DuckLakeFunctions::BindDuckLakeScan(context, function);
+	return DuckLakeFunctions::BindDuckLakeScan(context, function, *format);
 }
 
 } // namespace duckdb

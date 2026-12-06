@@ -182,6 +182,7 @@ public:
 	}
 
 	const string &DataPath() const;
+	bool HasDataFiles(DuckLakeTransaction &transaction);
 	virtual_column_map_t GetVirtualColumns() const override;
 	vector<column_t> GetRowIdColumns() const override;
 

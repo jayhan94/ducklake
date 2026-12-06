@@ -1,4 +1,5 @@
 #include "storage/ducklake_schema_entry.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/dependency_manager.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -143,14 +144,20 @@ DuckLakeSchemaEntry::CreateTableExtended(CatalogTransaction transaction, BoundCr
 		table_entry->SetSortData(
 		    DuckLakeTableEntry::BuildSortData(duck_transaction, table_entry->GetColumns(), base_info.sort_keys));
 	}
+	auto &duck_catalog = catalog.Cast<DuckLakeCatalog>();
+	map<string, string> resolved_options;
 	if (!prebuilt_table_options.empty()) {
-		table_entry->SetTableOptions(std::move(prebuilt_table_options));
+		resolved_options = std::move(prebuilt_table_options);
 	} else if (!base_info.options.empty()) {
-		table_entry->SetTableOptions(DuckLakeTableEntry::ParseTableOptions(
-		    transaction.GetContext(), catalog.Cast<DuckLakeCatalog>(), base_info.options, table_entry->GetColumns(),
-		    table_entry->GetFieldData(), table_entry->GetPartitionData().get(), base_info.GetTableName()));
+		resolved_options = DuckLakeTableEntry::ParseTableOptions(
+		    transaction.GetContext(), duck_catalog, base_info.options, table_entry->GetColumns(),
+		    table_entry->GetFieldData(), table_entry->GetPartitionData().get(), base_info.GetTableName());
 	}
-	DuckLakeUtil::ValidateNoInlinedSystemColumns(catalog.Cast<DuckLakeCatalog>(), transaction.GetContext(), schema_id,
+	duck_catalog.ValidateAndPinTableFormat(schema_id, table_id, table_entry->GetColumns(), resolved_options);
+	if (!resolved_options.empty()) {
+		table_entry->SetTableOptions(std::move(resolved_options));
+	}
+	DuckLakeUtil::ValidateNoInlinedSystemColumns(duck_catalog, transaction.GetContext(), schema_id,
 	                                             table_entry->GetColumns(), &table_entry->GetTableOptions());
 	duck_transaction.GetMetadataManager().OnCreateTable(*this, base_info, *table_entry);
 	auto result = table_entry.get();

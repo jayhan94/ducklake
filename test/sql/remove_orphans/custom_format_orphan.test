@@ -1,0 +1,74 @@
+# name: test/sql/remove_orphans/custom_format_orphan.test
+# description: ducklake_delete_orphaned_files discovers orphaned files of registered data file formats
+# group: [remove_orphans]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+CALL ducklake_register_file_format('cparq', '{
+    "extension": "parquet",
+    "file_extension": "cparq",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true
+}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (
+    DATA_PATH '{DATA_PATH}/ducklake_custom_format_orphan',
+    DATA_INLINING_ROW_LIMIT 0
+)
+
+statement ok
+CREATE TABLE ducklake.test WITH (data_file_format = 'cparq') AS SELECT i FROM range(100) t(i)
+
+statement ok
+SET VARIABLE live_cparq = (
+    SELECT data_file
+    FROM ducklake_list_files('ducklake', 'test')
+    LIMIT 1
+)
+
+# Copy a live .cparq file to an unreferenced orphan path and an unrelated suffix
+statement ok
+COPY (
+    SELECT content FROM read_blob(getvariable('live_cparq'))
+) TO '{DATA_PATH}/ducklake_custom_format_orphan/main/test/orphan-data.cparq' (FORMAT BLOB)
+
+statement ok
+COPY (
+    SELECT content FROM read_blob(getvariable('live_cparq'))
+) TO '{DATA_PATH}/ducklake_custom_format_orphan/main/test/unrelated.bin' (FORMAT BLOB)
+
+query I
+SELECT count(*)
+FROM ducklake_delete_orphaned_files('ducklake', cleanup_all => true, dry_run => true)
+----
+1
+
+statement ok
+CALL ducklake_delete_orphaned_files('ducklake', cleanup_all => true)
+
+query I
+SELECT count(*)
+FROM glob('{DATA_PATH}/ducklake_custom_format_orphan/main/test/orphan-data.cparq')
+----
+0
+
+query I
+SELECT count(*)
+FROM glob('{DATA_PATH}/ducklake_custom_format_orphan/main/test/unrelated.bin')
+----
+1
+
+query I
+SELECT count(*) FROM ducklake.test
+----
+100

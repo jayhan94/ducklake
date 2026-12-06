@@ -1,8 +1,10 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "common/ducklake_util.hpp"
+#include "common/ducklake_version.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_schema_entry.hpp"
 
@@ -44,6 +46,44 @@ static void ValidateNoReservedInliningColumns(ClientContext &context, DuckLakeCa
 	}
 }
 
+static void ValidateDataFileFormatForTable(DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
+                                           DuckLakeTableEntry &table, const DuckLakeFileFormat &format) {
+	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
+	auto current_format =
+	    catalog.GetDataFileFormatName(schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions());
+	if (!StringUtil::CIEquals(current_format, format.GetName()) && table.HasDataFiles(transaction)) {
+		throw InvalidInputException("Cannot change data_file_format on table %s because it already contains data files",
+		                            table.name);
+	}
+	format.CheckSupportedTypes(table.GetColumns());
+}
+
+static void ValidateDataFileFormatForScope(ClientContext &context, DuckLakeCatalog &catalog,
+                                           optional_ptr<DuckLakeSchemaEntry> schema,
+                                           optional_ptr<DuckLakeTableEntry> table, const DuckLakeFileFormat &format) {
+	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	if (table) {
+		ValidateDataFileFormatForTable(catalog, transaction, *table, format);
+		return;
+	}
+	bool global_scope = !schema;
+	auto tables = schema ? DuckLakeBaseMetadataFunction::GetTablesInSchema(context, *schema)
+	                     : DuckLakeBaseMetadataFunction::GetTablesInScope(context, catalog, "", "");
+	for (auto &table_ref : tables) {
+		auto &entry = table_ref.get();
+		SchemaIndex override_scope_id;
+		if (global_scope) {
+			override_scope_id = entry.ParentSchema().Cast<DuckLakeSchemaEntry>().GetSchemaId();
+		}
+		string override_val;
+		if (catalog.TryGetScopedConfigOption("data_file_format", override_val, override_scope_id, entry.GetTableId(),
+		                                     &entry.GetTableOptions())) {
+			continue;
+		}
+		ValidateDataFileFormatForTable(catalog, transaction, entry, format);
+	}
+}
+
 struct DuckLakeSetOptionData : public TableFunctionData {
 	DuckLakeSetOptionData(DuckLakeCatalog &catalog, DuckLakeConfigOption option_p)
 	    : catalog(catalog), option(std::move(option_p)) {
@@ -81,6 +121,15 @@ static unique_ptr<FunctionData> DuckLakeSetOptionBind(ClientContext &context, Ta
 	}
 	if (option == "data_inlining_row_limit" && std::stoull(value) > 0) {
 		ValidateNoReservedInliningColumns(context, catalog, schema_entry, table_entry);
+	}
+	if (option == "data_file_format") {
+		if (!catalog.SupportsCustomDataFileFormats()) {
+			ThrowUnsupportedByVersion(catalog.GetDuckLakeVersion(), "the data_file_format option");
+		}
+		auto format = DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, value);
+		value = format->GetName();
+		catalog.CheckDataFileFormatEncryption(*format);
+		ValidateDataFileFormatForScope(context, catalog, schema_entry, table_entry, *format);
 	}
 	if (table_entry) {
 		config_option.table_id = table_entry->GetTableId();

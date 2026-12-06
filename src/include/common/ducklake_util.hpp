@@ -122,7 +122,8 @@ public:
 
 	static string ParseConfigOptionValue(ClientContext &context, const string &option, const Value &val);
 	static void ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table);
-	static void ValidateConfigOptionName(const string &option);
+	static void ValidateConfigOptionName(ClientContext &context, const string &option);
+	static bool IsBuiltInConfigOption(const string &option);
 	//! The description of a config option, NULL if DuckLake does not know the option
 	static Value GetConfigOptionDescription(const string &option);
 

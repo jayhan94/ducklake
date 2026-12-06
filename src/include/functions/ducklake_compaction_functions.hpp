@@ -44,10 +44,11 @@ public:
 	DuckLakeLogicalCompaction(TableIndex table_index, DuckLakeTableEntry &table,
 	                          vector<DuckLakeCompactionFileEntry> source_files_p, string encryption_key_p,
 	                          optional_idx partition_id, vector<Value> partition_values_p, optional_idx row_id_start,
-	                          CompactionType type)
+	                          CompactionType type, string file_format_p = "parquet")
 	    : table_index(table_index), table(table), source_files(std::move(source_files_p)),
 	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id),
-	      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type) {
+	      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type),
+	      file_format(std::move(file_format_p)) {
 	}
 
 	TableIndex table_index;
@@ -58,6 +59,7 @@ public:
 	vector<Value> partition_values;
 	optional_idx row_id_start;
 	CompactionType type;
+	string file_format;
 	//! Whether the rows reach the rotating copy in the order they must be written in
 	bool ordered_input = false;
 

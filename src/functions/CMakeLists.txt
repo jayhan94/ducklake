@@ -18,6 +18,7 @@ add_library(
   ducklake_branches.cpp
   ducklake_snapshot_tags.cpp
   ducklake_options.cpp
+  ducklake_register_file_format.cpp
   ducklake_register_metadata_profile.cpp
   ducklake_settings.cpp
   ducklake_table_changes.cpp

@@ -3618,7 +3618,10 @@ DuckLakeFileData DuckLakeMetadataManager::ReadDataFile(DuckLakeTableEntry &table
 	if (!row.IsNull(col_idx)) {
 		auto file_format = row.GetValue<string>(col_idx);
 		if (!StringUtil::CIEquals(file_format, "parquet")) {
-			throw NotImplementedException("Unsupported data file format: %s", file_format);
+			if (!transaction.GetCatalog().SupportsCustomDataFileFormats()) {
+				throw NotImplementedException("Unsupported data file format: %s", file_format);
+			}
+			data.data_format = StringUtil::Lower(file_format);
 		}
 	}
 	col_idx++;
@@ -4642,6 +4645,15 @@ WHERE data.table_id=%d AND data.begin_snapshot <= {SNAPSHOT_ID} AND (
 		files.push_back(std::move(file_entry));
 	}
 	return files;
+}
+
+bool DuckLakeMetadataManager::TableHasDataFiles(DuckLakeTableEntry &table) {
+	auto query = StringUtil::Format("SELECT 1 FROM {METADATA_CATALOG}.ducklake_data_file WHERE table_id=%d LIMIT 1;",
+	                                table.GetTableId().index);
+	auto result = Query(query);
+	result->ThrowIfError("Failed to check if table has data files in DuckLake: ");
+	auto chunk = result->Fetch();
+	return chunk && chunk->size() > 0;
 }
 
 vector<DuckLakeDeleteScanEntry>
@@ -7277,10 +7289,12 @@ void DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &co
 			data_file_appender.Append<int64_t>(begin_snapshot_val); // begin_snapshot
 			data_file_appender.Append(Value());                     // end_snapshot (NULL)
 		}
-		data_file_appender.Append(Value());                                             // file_order (NULL)
-		data_file_appender.Append<string_t>(string_t(path.path));                       // path
-		data_file_appender.Append<bool>(path.path_is_relative);                         // path_is_relative
-		data_file_appender.Append<string_t>(string_t("parquet"));                       // file_format
+		data_file_appender.Append(Value());                       // file_order (NULL)
+		data_file_appender.Append<string_t>(string_t(path.path)); // path
+		data_file_appender.Append<bool>(path.path_is_relative);   // path_is_relative
+		static const string PARQUET_FORMAT = "parquet";
+		const string &file_format = file.format.empty() ? PARQUET_FORMAT : file.format;
+		data_file_appender.Append<string_t>(string_t(file_format));                     // file_format
 		data_file_appender.Append<int64_t>(static_cast<int64_t>(file.row_count));       // record_count
 		data_file_appender.Append<int64_t>(static_cast<int64_t>(file.file_size_bytes)); // file_size_bytes
 		AppendBigintOrNull(data_file_appender, file.footer_size);
@@ -7427,10 +7441,13 @@ string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeF
 			visibility_values.push_back(AddEventTuple(table_id, data_file_index, begin_snapshot));
 			range_columns = string();
 		}
-		auto data_file_value = StringUtil::Format(
-		    "(%d, %d%s, NULL, %s, %s, 'parquet', %d, %d, %s, %s, %s, %s, %s, %s", data_file_index, table_id,
-		    range_columns, SQLString(path.path), DuckLakeUtil::BoolLiteral(path.path_is_relative), file.row_count,
-		    file.file_size_bytes, footer_size, row_id, partition_id, encryption_key, mapping, partial_max);
+		static const string PARQUET_FORMAT = "parquet";
+		const string &file_format = file.format.empty() ? PARQUET_FORMAT : file.format;
+		auto data_file_value =
+		    StringUtil::Format("(%d, %d%s, NULL, %s, %s, %s, %d, %d, %s, %s, %s, %s, %s, %s", data_file_index, table_id,
+		                       range_columns, SQLString(path.path), DuckLakeUtil::BoolLiteral(path.path_is_relative),
+		                       SQLString(file_format), file.row_count, file.file_size_bytes, footer_size, row_id,
+		                       partition_id, encryption_key, mapping, partial_max);
 		if (supports_v1_1_metadata) {
 			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.row_group_count);
 		}
@@ -8768,12 +8785,18 @@ vector<DuckLakeFileForCleanup> DuckLakeMetadataManager::GetOrphanFilesForCleanup
 		known_files.insert(canonical_path(path));
 	}
 
-	auto data_suffix = SQLString::ToString("." + string(DuckLakeFileFormats::Parquet().GetFileExtension()));
+	auto &db = transaction.GetCatalog().GetDatabase();
+	vector<string> suffix_predicates;
+	for (const auto &ext : DuckLakeFileFormats::Get(db).GetFileExtensions()) {
+		suffix_predicates.push_back(StringUtil::Format("suffix(filename, %s)", SQLString::ToString("." + ext)));
+	}
+	suffix_predicates.push_back("suffix(filename, '.puffin')");
+	auto suffix_filter = StringUtil::Join(suffix_predicates, " OR ");
 	auto query = StringUtil::Format(R"(SELECT filename
 FROM read_blob({DATA_PATH} || '**') files
-WHERE (suffix(filename, %s) OR suffix(filename, '.puffin'))
+WHERE (%s)
 %s)",
-	                                data_suffix, filter);
+	                                suffix_filter, filter);
 	SubstituteCatalogPlaceholders(query);
 	auto res = transaction.ExecuteRaw(query);
 	res->ThrowIfError("Failed to get files scheduled for deletion from DuckLake: ");

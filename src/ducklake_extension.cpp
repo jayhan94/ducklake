@@ -107,6 +107,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(DuckLakeCommitFunction());
 	loader.RegisterFunction(DuckLakeRegisterMetadataProfileFunction());
 
+	DuckLakeRegisterFileFormatFunction register_file_format;
+	loader.RegisterFunction(register_file_format);
+
 	// Register ducklake_scan so it can be found during deserialization
 	loader.RegisterFunction(DuckLakeFunctions::GetDuckLakeScanFunction(loader.GetDatabaseInstance()));
 
