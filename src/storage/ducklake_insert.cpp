@@ -27,6 +27,7 @@
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/execution/operator/order/physical_order.hpp"
+#include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -537,6 +538,42 @@ static void GeneratePartitionExpressions(ClientContext &context, DuckLakeCopyInp
 	}
 }
 
+//! Rebinds a prepared statement on every execution when an insert has session-dependent sort keys or a fixed filename
+class DuckLakeInsertRebindState : public ClientContextState {
+public:
+	static constexpr const char *KEY = "ducklake_insert_rebind";
+
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                          RebindQueryInfo current_rebind) override {
+		auto &physical_plan = info.prepared_statement.physical_plan;
+		if (physical_plan && RequiresRebind(physical_plan->Root())) {
+			return RebindQueryInfo::ATTEMPT_TO_REBIND;
+		}
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+
+private:
+	static bool RequiresRebind(const PhysicalOperator &op) {
+		auto insert = dynamic_cast<const DuckLakeInsert *>(&op);
+		if (insert && insert->requires_rebind) {
+			return true;
+		}
+		if (op.type == PhysicalOperatorType::MERGE_INTO) {
+			for (auto &action : op.Cast<PhysicalMergeInto>().actions) {
+				if (action->op && RequiresRebind(*action->op)) {
+					return true;
+				}
+			}
+		}
+		for (auto &child : op.GetChildren()) {
+			if (RequiresRebind(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
 DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckLakeCopyInput &copy_input) {
 	auto &catalog = copy_input.catalog;
 	DuckLakeOptionScope scope(copy_input.schema_id, copy_input.table_id, &copy_input.table_options);
@@ -596,6 +633,8 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	}
 	if (!copy.rotate && !copy.partition_output && !copy.per_thread_output) {
 		copy.file_path = copy.filename_pattern.CreateFilename(fs, copy.file_path, copy.file_extension, 0);
+		copy_input.requires_rebind = true;
+		context.registered_state->GetOrCreate<DuckLakeInsertRebindState>(DuckLakeInsertRebindState::KEY);
 	}
 	copy.write_partition_columns = true;
 	copy.return_type = CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
@@ -676,35 +715,6 @@ string DuckLakeCatalog::GenerateEncryptionKey(ClientContext &context) const {
 	return string(char_ptr_cast(bytes), ENCRYPTION_KEY_SIZE);
 }
 
-//! Rebinds a prepared statement on every execution if it inserts with sort keys that depend on the session
-class DuckLakeSortRebindState : public ClientContextState {
-public:
-	static constexpr const char *KEY = "ducklake_sort_rebind";
-
-	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
-	                                          RebindQueryInfo current_rebind) override {
-		auto &physical_plan = info.prepared_statement.physical_plan;
-		if (physical_plan && SortRequiresRebind(physical_plan->Root())) {
-			return RebindQueryInfo::ATTEMPT_TO_REBIND;
-		}
-		return RebindQueryInfo::DO_NOT_REBIND;
-	}
-
-private:
-	static bool SortRequiresRebind(const PhysicalOperator &op) {
-		auto insert = dynamic_cast<const DuckLakeInsert *>(&op);
-		if (insert && insert->sort_requires_rebind) {
-			return true;
-		}
-		for (auto &child : op.GetChildren()) {
-			if (SortRequiresRebind(child.get())) {
-				return true;
-			}
-		}
-		return false;
-	}
-};
-
 //! Wrap the pipeline in an ORDER BY on the sort keys, usable before the table entry exists (CTAS)
 static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planner, DuckLakeInsertPipeline &pipeline,
                            SchemaCatalogEntry &schema, const ColumnList &columns, const Identifier &table_name,
@@ -737,7 +747,7 @@ static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planne
 	// the sort keys are bound after the statement, so the statement cannot know that they need a rebind
 	if (binder->GetStatementProperties().always_require_rebind) {
 		pipeline.sort_requires_rebind = true;
-		context.registered_state->GetOrCreate<DuckLakeSortRebindState>(DuckLakeSortRebindState::KEY);
+		context.registered_state->GetOrCreate<DuckLakeInsertRebindState>(DuckLakeInsertRebindState::KEY);
 	}
 
 	// Convert BoundColumnRefExpression to BoundReferenceExpression for physical plan
@@ -777,11 +787,12 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context
 	return result;
 }
 
-PhysicalOperator &DuckLakeInsertPipeline::AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy) {
+PhysicalOperator &DuckLakeInsertPipeline::AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy,
+                                                       bool copy_requires_rebind) {
 	if (inline_data) {
 		inline_data->insert = insert.Cast<DuckLakeInsert>();
 	}
-	insert.Cast<DuckLakeInsert>().sort_requires_rebind = sort_requires_rebind;
+	insert.Cast<DuckLakeInsert>().requires_rebind = sort_requires_rebind || copy_requires_rebind;
 	insert.children.push_back(copy);
 	return insert;
 }
@@ -850,7 +861,7 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	auto &physical_copy = DuckLakeInsert::PlanCopyForInsert(context, planner, copy_input, pipeline.root.get());
 	auto &insert = DuckLakeInsert::PlanInsert(context, planner, ducklake_table, std::move(copy_input.encryption_key),
 	                                          std::move(copy_input.file_format));
-	return pipeline.AttachInsert(insert, physical_copy);
+	return pipeline.AttachInsert(insert, physical_copy, copy_input.requires_rebind);
 }
 
 PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
@@ -893,7 +904,7 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 	    op.types, op.schema, std::move(op.info), std::move(table_uuid), std::move(table_data_path),
 	    std::move(partition_data), std::move(sort_data), std::move(table_options), std::move(copy_input.encryption_key),
 	    std::move(copy_input.file_format));
-	return pipeline.AttachInsert(insert, physical_copy);
+	return pipeline.AttachInsert(insert, physical_copy, copy_input.requires_rebind);
 }
 
 } // namespace duckdb

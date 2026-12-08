@@ -1932,6 +1932,18 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	context.publishes_with_batch = metadata_manager->CommitsEachStatement();
 	context.catalog_version = ducklake_catalog.GetDuckLakeVersion();
 	context.commit_chain = ducklake_catalog.AttachedChain();
+	for (const auto &change : config_option_undo) {
+		if (change.option.option.key != "data_file_format") {
+			continue;
+		}
+		if (change.option.table_id.IsValid()) {
+			context.changed_table_data_file_formats.insert(change.option.table_id.index);
+		} else if (change.option.schema_id.IsValid()) {
+			context.changed_schema_data_file_formats.insert(change.option.schema_id.index);
+		} else {
+			context.changed_global_data_file_format = true;
+		}
+	}
 	context.snapshot_and_stats_query =
 	    metadata_manager->GetSnapshotAndStatsAndChangesQuery(transaction_snapshot, context.SupportsV1_1Metadata());
 	state->Commit(transaction_changes, retry_config, context);

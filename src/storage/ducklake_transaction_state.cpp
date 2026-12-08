@@ -2815,6 +2815,96 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += DuckLakeMetadataManager::WriteNewColumnMappings(result.new_column_mappings);
 	}
 
+	struct DataFileFormatConfig {
+		string global_format = "parquet";
+		unordered_map<idx_t, string> schema_formats;
+		unordered_map<idx_t, string> table_formats;
+
+		string Resolve(idx_t table_id, optional_idx schema_id) const {
+			auto tbl_it = table_formats.find(table_id);
+			if (tbl_it != table_formats.end()) {
+				return tbl_it->second;
+			}
+			if (schema_id.IsValid()) {
+				auto sch_it = schema_formats.find(schema_id.GetIndex());
+				if (sch_it != schema_formats.end()) {
+					return sch_it->second;
+				}
+			}
+			return global_format;
+		}
+	};
+	auto load_data_file_format_config = [&]() {
+		DataFileFormatConfig config;
+		auto meta_res =
+		    context.query_metadata("SELECT scope, scope_id, value FROM {METADATA_CATALOG}.ducklake_metadata "
+		                           "WHERE key = 'data_file_format';");
+		meta_res->ThrowIfError("Failed to verify data_file_format during commit: ");
+		for (auto &row : *meta_res) {
+			auto val = StringUtil::Lower(row.GetValue<string>(2));
+			if (row.IsNull(0)) {
+				config.global_format = std::move(val);
+			} else {
+				auto scope = row.GetValue<string>(0);
+				auto scope_id = row.GetValue<idx_t>(1);
+				if (scope == "table") {
+					config.table_formats[scope_id] = std::move(val);
+				} else if (scope == "schema") {
+					config.schema_formats[scope_id] = std::move(val);
+				}
+			}
+		}
+		return config;
+	};
+	if (context.HasDataFileFormatChanges() && context.SupportsFileVisibilityEvents() && context.query_metadata) {
+		auto format_config = load_data_file_format_config();
+		string live_table =
+		    context.SupportsRowVisibility()
+		        ? DuckLakeMetadataManager::RowVisibility(context.commit_chain, "t",
+		                                                 DuckLakeMetadataManager::RowKind("table"), string())
+		        : "t.end_snapshot IS NULL";
+		string scope_filter;
+		if (!context.changed_global_data_file_format) {
+			vector<string> conditions;
+			if (!context.changed_table_data_file_formats.empty()) {
+				vector<string> ids;
+				for (auto id : context.changed_table_data_file_formats) {
+					ids.push_back(to_string(id));
+				}
+				conditions.push_back(StringUtil::Format("df.table_id IN (%s)", StringUtil::Join(ids, ", ")));
+			}
+			if (!context.changed_schema_data_file_formats.empty()) {
+				vector<string> ids;
+				for (auto id : context.changed_schema_data_file_formats) {
+					ids.push_back(to_string(id));
+				}
+				conditions.push_back(StringUtil::Format("t.schema_id IN (%s)", StringUtil::Join(ids, ", ")));
+			}
+			scope_filter = StringUtil::Format(" AND (%s)", StringUtil::Join(conditions, " OR "));
+		}
+		auto files_res = context.query_metadata(StringUtil::Format(
+		    "SELECT DISTINCT df.table_id, t.schema_id, t.table_name, df.file_format "
+		    "FROM {METADATA_CATALOG}.ducklake_data_file df "
+		    "JOIN {METADATA_CATALOG}.ducklake_table t ON df.table_id = t.table_id "
+		    "WHERE %s%s;",
+		    live_table, scope_filter));
+		files_res->ThrowIfError("Failed to verify data_file_format changes during commit: ");
+		for (auto &row : *files_res) {
+			TableIndex table_id(row.GetValue<idx_t>(0));
+			if (dropped_tables.count(table_id)) {
+				continue;
+			}
+			auto schema_id = row.GetValue<idx_t>(1);
+			auto table_name = row.GetValue<string>(2);
+			auto file_format = row.IsNull(3) ? string("parquet") : StringUtil::Lower(row.GetValue<string>(3));
+			auto expected = format_config.Resolve(table_id.index, schema_id);
+			if (file_format != expected) {
+				throw InvalidInputException(
+				    "Cannot change data_file_format on table %s because it already contains data files", table_name);
+			}
+		}
+	}
+
 	auto write_data_files_sql = [&](const vector<DuckLakeFileInfo> &files) {
 		if (files.empty()) {
 			return string();
@@ -2850,32 +2940,12 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 				}
 			}
 			if (!written_formats.empty()) {
-				auto meta_res =
-				    context.query_metadata("SELECT scope, scope_id, value FROM {METADATA_CATALOG}.ducklake_metadata "
-				                           "WHERE key = 'data_file_format';");
-				meta_res->ThrowIfError("Failed to verify data_file_format during commit: ");
-				string global_format = "parquet";
-				unordered_map<idx_t, string> schema_formats;
-				unordered_map<idx_t, string> table_formats;
-				for (auto &row : *meta_res) {
-					auto val = StringUtil::Lower(row.GetValue<string>(2));
-					if (row.IsNull(0)) {
-						global_format = std::move(val);
-					} else {
-						auto scope = row.GetValue<string>(0);
-						auto scope_id = row.GetValue<idx_t>(1);
-						if (scope == "table") {
-							table_formats[scope_id] = std::move(val);
-						} else if (scope == "schema") {
-							schema_formats[scope_id] = std::move(val);
-						}
-					}
-				}
+				auto format_config = load_data_file_format_config();
 				unordered_map<idx_t, idx_t> table_schemas;
-				if (!schema_formats.empty()) {
+				if (!format_config.schema_formats.empty()) {
 					vector<string> id_list;
 					for (const auto &entry : written_formats) {
-						if (!table_formats.count(entry.first)) {
+						if (!format_config.table_formats.count(entry.first)) {
 							id_list.push_back(to_string(entry.first));
 						}
 					}
@@ -2891,19 +2961,10 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 					}
 				}
 				for (const auto &entry : written_formats) {
-					string expected = global_format;
-					auto tbl_it = table_formats.find(entry.first);
-					if (tbl_it != table_formats.end()) {
-						expected = tbl_it->second;
-					} else {
-						auto sch_id_it = table_schemas.find(entry.first);
-						if (sch_id_it != table_schemas.end()) {
-							auto sch_it = schema_formats.find(sch_id_it->second);
-							if (sch_it != schema_formats.end()) {
-								expected = sch_it->second;
-							}
-						}
-					}
+					auto sch_id_it = table_schemas.find(entry.first);
+					optional_idx schema_id =
+					    sch_id_it != table_schemas.end() ? optional_idx(sch_id_it->second) : optional_idx();
+					auto expected = format_config.Resolve(entry.first, schema_id);
 					if (entry.second != expected) {
 						throw TransactionException(
 						    "Transaction conflict - data_file_format for table %llu changed concurrently (expected "

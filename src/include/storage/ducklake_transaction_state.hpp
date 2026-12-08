@@ -203,6 +203,14 @@ struct DuckLakeCommitContext {
 	}
 	//! The lineage the commit continues, main for a server side commit
 	DuckLakeBranchChain commit_chain = DuckLakeBranchChain::Main();
+	//! Scopes where this transaction changed data_file_format, revalidated against ducklake_data_file on commit/retry
+	bool changed_global_data_file_format = false;
+	unordered_set<idx_t> changed_schema_data_file_formats;
+	unordered_set<idx_t> changed_table_data_file_formats;
+	bool HasDataFileFormatChanges() const {
+		return changed_global_data_file_format || !changed_schema_data_file_formats.empty() ||
+		       !changed_table_data_file_formats.empty();
+	}
 	//! Column names of the inlined data tables under this catalog version.
 	DuckLakeInlinedColNames InlinedColNames() const {
 		return DuckLakeInlinedColNames(SupportsV1_1Metadata(), SupportsRowVisibility());

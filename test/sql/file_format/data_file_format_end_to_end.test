@@ -542,3 +542,91 @@ query I
 SELECT sum(id) FROM dl.norot_inlined
 ----
 11
+
+# Prepared INSERT on non-rotating unpartitioned format generates distinct filenames across executions
+statement ok
+CREATE TABLE dl.norot_prep (id INTEGER) WITH (data_file_format = 'cparq_norot')
+
+statement ok
+BEGIN
+
+statement ok
+PREPARE ins_norot AS INSERT INTO dl.norot_prep VALUES ($1)
+
+statement ok
+EXECUTE ins_norot(100)
+
+statement ok
+EXECUTE ins_norot(200)
+
+statement ok
+COMMIT
+
+statement ok
+DEALLOCATE ins_norot
+
+query I
+SELECT id FROM dl.norot_prep ORDER BY id
+----
+100
+200
+
+query I
+SELECT COUNT(DISTINCT f.path) FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'norot_prep'
+----
+2
+
+# Prepared ducklake_set_option revalidates table mutability at execution time
+statement ok
+CREATE TABLE dl.prep_fmt_tbl (id INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+PREPARE set_fmt AS SELECT * FROM ducklake_set_option('dl', 'data_file_format', 'cparq', table_name => 'prep_fmt_tbl')
+
+statement ok
+INSERT INTO dl.prep_fmt_tbl VALUES (1)
+
+statement error
+EXECUTE set_fmt
+----
+Cannot change data_file_format on table "prep_fmt_tbl" because it already contains data files
+
+statement ok
+ROLLBACK
+
+statement ok
+DEALLOCATE set_fmt
+
+# Concurrent file commit blocks a pending data_file_format change on commit/retry
+statement ok
+CREATE TABLE dl.conc_fmt_tbl (id INTEGER)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+INSERT INTO dl.conc_fmt_tbl VALUES (42)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq', table_name => 'conc_fmt_tbl')
+
+statement ok con2
+COMMIT
+
+statement error con1
+COMMIT
+----
+Cannot change data_file_format on table
+
+query I
+SELECT id FROM dl.conc_fmt_tbl
+----
+42

@@ -1471,8 +1471,8 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 				throw InvalidInputException(
 				    "Cannot change data_file_format on table %s because it already contains data files", name);
 			}
-			auto current_format = ducklake_catalog.GetDataFileFormatName(schema_id, GetTableId(), &table_options);
-			auto inherited_format = ducklake_catalog.GetDataFileFormatName(schema_id, TableIndex());
+			auto current_format = ducklake_catalog.GetDataFileFormatName(GetSchemaId(), GetTableId(), &table_options);
+			auto inherited_format = ducklake_catalog.GetDataFileFormatName(GetSchemaId(), TableIndex());
 			if (!StringUtil::CIEquals(current_format, inherited_format)) {
 				auto format = DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, inherited_format);
 				ducklake_catalog.CheckDataFileFormatEncryption(*format);

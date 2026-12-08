@@ -1413,7 +1413,7 @@ void DuckLakeCatalog::CheckDataFileFormatEncryption(const DuckLakeFileFormat &fo
 string DuckLakeCatalog::GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
                                               optional_ptr<const map<string, string>> table_options) const {
 	string format_name;
-	if (!TryGetConfigOption("data_file_format", format_name, schema_id, table_id, table_options) ||
+	if (!TryGetConfigOption("data_file_format", format_name, DuckLakeOptionScope(schema_id, table_id, table_options)) ||
 	    format_name.empty()) {
 		return "parquet";
 	}

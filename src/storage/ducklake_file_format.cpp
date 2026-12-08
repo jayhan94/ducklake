@@ -627,11 +627,10 @@ unique_ptr<CopyInfo> DuckLakeRegisteredFileFormat::CreateCopyInfo(const DuckLake
 	for (const auto &entry : copy_options) {
 		info->options[Identifier(entry.first)].push_back(entry.second);
 	}
-	const auto schema_id = copy_input.schema_id;
-	const auto table_id = copy_input.table_id;
+	DuckLakeOptionScope scope(copy_input.schema_id, copy_input.table_id, &copy_input.table_options);
 	for (const auto &entry : table_options) {
 		string option_value;
-		if (catalog.TryGetConfigOption(entry.first, option_value, schema_id, table_id, &copy_input.table_options)) {
+		if (catalog.TryGetConfigOption(entry.first, option_value, scope)) {
 			auto &option_values = info->options[Identifier(entry.second.copy_option)];
 			option_values.clear();
 			option_values.push_back(ParseStoredTableOptionValue(entry.second, option_value));

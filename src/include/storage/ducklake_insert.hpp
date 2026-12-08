@@ -78,7 +78,7 @@ struct DuckLakeInsertPipeline {
 	//! Whether the sort keys depend on the session, like getvariable()
 	bool sort_requires_rebind = false;
 
-	PhysicalOperator &AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy);
+	PhysicalOperator &AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy, bool copy_requires_rebind = false);
 };
 
 class DuckLakeInsert : public PhysicalOperator {
@@ -116,8 +116,8 @@ public:
 	string file_format;
 	//! Whether the rows to insert depend on the rows of the table, like the NOT MATCHED rows of a MERGE
 	bool reads_table = false;
-	//! Whether the sort keys depend on the session, like getvariable()
-	bool sort_requires_rebind = false;
+	//! Whether the insert plan must be rebound on every prepared execution (session-dependent sort or fixed output path)
+	bool requires_rebind = false;
 
 public:
 	// // Source interface
@@ -202,6 +202,8 @@ struct DuckLakeCopyInput {
 	optional_idx get_table_index;
 	//! Whether the rows reach the copy in the order they must be written in
 	bool ordered_input = false;
+	//! Whether the copy plan generated a fixed output filename and must rebind on each execution
+	bool requires_rebind = false;
 };
 
 } // namespace duckdb
