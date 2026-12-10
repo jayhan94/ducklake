@@ -55,3 +55,28 @@ JOIN "__ducklake_metadata_rest_lake".ducklake_table t ON t.table_id = f.table_id
 WHERE t.table_name = 'c_tbl'
 ----
 cparq	true
+
+# The server removes orphaned files while preserving files committed by the client.
+statement ok rest_db:rest_server_con
+COPY (SELECT 42 AS id) TO '{TEST_DIR}/{BASE_TEST_NAME}_rest_files/orphan.cparq' (FORMAT parquet)
+
+statement error
+CALL ducklake_delete_orphaned_files('dl', cleanup_all => true)
+----
+DuckLake REST catalogs do not support deleting orphaned files
+
+query T rest_db:rest_server_con
+SELECT parse_filename(path) FROM ducklake_delete_orphaned_files('rest_lake', cleanup_all => true)
+----
+orphan.cparq
+
+query I rest_db:rest_server_con
+SELECT count(*) FROM glob('{TEST_DIR}/{BASE_TEST_NAME}_rest_files/orphan.cparq')
+----
+0
+
+query IT
+SELECT id, label FROM dl.c_tbl ORDER BY id
+----
+1	a
+3	c

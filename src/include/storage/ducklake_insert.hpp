@@ -116,7 +116,8 @@ public:
 	string file_format;
 	//! Whether the rows to insert depend on the rows of the table, like the NOT MATCHED rows of a MERGE
 	bool reads_table = false;
-	//! Whether the insert plan must be rebound on every prepared execution (session-dependent sort or fixed output path)
+	//! Whether the insert plan must be rebound on every prepared execution (session-dependent sort or fixed output
+	//! path)
 	bool requires_rebind = false;
 
 public:

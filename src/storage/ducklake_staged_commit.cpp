@@ -148,9 +148,10 @@ static void StageDataFile(StagedRows &staged, const DuckLakeDataFile &file, idx_
 	staged[DuckLakeStagedTableType::DATA_FILE].push_back(StringUtil::Format(
 	    "(%llu, %llu, %llu, %s, false, %s, %llu, %llu, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", local_file_id,
 	    table_id.index, file_order, SQLString(file.file_name), SQLString(file_format), file.row_count,
-	    file.file_size_bytes, DuckLakeUtil::OptionalIdxOrNull(file.footer_size), DuckLakeUtil::OptionalIdxOrNull(file.flush_row_id_start),
-	    DuckLakeUtil::OptionalIdxOrNull(file.partition_id), DuckLakeUtil::EncryptionKeyLiteral(file.encryption_key),
-	    DuckLakeUtil::MappingIdOrNull(file.mapping_id), DuckLakeUtil::OptionalIdxOrNull(file.max_partial_file_snapshot),
+	    file.file_size_bytes, DuckLakeUtil::OptionalIdxOrNull(file.footer_size),
+	    DuckLakeUtil::OptionalIdxOrNull(file.flush_row_id_start), DuckLakeUtil::OptionalIdxOrNull(file.partition_id),
+	    DuckLakeUtil::EncryptionKeyLiteral(file.encryption_key), DuckLakeUtil::MappingIdOrNull(file.mapping_id),
+	    DuckLakeUtil::OptionalIdxOrNull(file.max_partial_file_snapshot),
 	    DuckLakeUtil::OptionalIdxOrNull(file.begin_snapshot), compaction_id_literal,
 	    DuckLakeUtil::OptionalIdxOrNull(file.row_group_count), DuckLakeUtil::BoolLiteral(file.created_by_ducklake)));
 	for (auto &stat : file.column_stats) {

@@ -2858,11 +2858,10 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 	};
 	if (context.HasDataFileFormatChanges() && context.SupportsFileVisibilityEvents() && context.query_metadata) {
 		auto format_config = load_data_file_format_config();
-		string live_table =
-		    context.SupportsRowVisibility()
-		        ? DuckLakeMetadataManager::RowVisibility(context.commit_chain, "t",
-		                                                 DuckLakeMetadataManager::RowKind("table"), string())
-		        : "t.end_snapshot IS NULL";
+		string live_table = context.SupportsRowVisibility()
+		                        ? DuckLakeMetadataManager::RowVisibility(
+		                              context.commit_chain, "t", DuckLakeMetadataManager::RowKind("table"), string())
+		                        : "t.end_snapshot IS NULL";
 		string scope_filter;
 		if (!context.changed_global_data_file_format) {
 			vector<string> conditions;
@@ -2882,12 +2881,12 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			}
 			scope_filter = StringUtil::Format(" AND (%s)", StringUtil::Join(conditions, " OR "));
 		}
-		auto files_res = context.query_metadata(StringUtil::Format(
-		    "SELECT DISTINCT df.table_id, t.schema_id, t.table_name, df.file_format "
-		    "FROM {METADATA_CATALOG}.ducklake_data_file df "
-		    "JOIN {METADATA_CATALOG}.ducklake_table t ON df.table_id = t.table_id "
-		    "WHERE %s%s;",
-		    live_table, scope_filter));
+		auto files_res = context.query_metadata(
+		    StringUtil::Format("SELECT DISTINCT df.table_id, t.schema_id, t.table_name, df.file_format "
+		                       "FROM {METADATA_CATALOG}.ducklake_data_file df "
+		                       "JOIN {METADATA_CATALOG}.ducklake_table t ON df.table_id = t.table_id "
+		                       "WHERE %s%s;",
+		                       live_table, scope_filter));
 		files_res->ThrowIfError("Failed to verify data_file_format changes during commit: ");
 		for (auto &row : *files_res) {
 			TableIndex table_id(row.GetValue<idx_t>(0));
