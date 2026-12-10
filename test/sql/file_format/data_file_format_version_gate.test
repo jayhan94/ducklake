@@ -1,0 +1,87 @@
+# name: test/sql/file_format/data_file_format_version_gate.test
+# description: data_file_format and non-Parquet data files require a DuckLake 2.0 catalog
+# group: [file_format]
+
+require ducklake
+
+require parquet
+
+statement ok
+CALL ducklake_register_file_format('cparq', '{
+    "extension": "parquet",
+    "file_extension": "cparq",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true
+}')
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/file_format_version_gate.db' AS dl (
+    DATA_PATH '{TEST_DIR}/file_format_version_gate_data',
+    METADATA_CATALOG 'meta',
+    DUCKLAKE_VERSION '1.1',
+    DATA_INLINING_ROW_LIMIT 0
+)
+
+# Setting data_file_format is rejected on DuckLake 1.1
+statement error
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq')
+----
+DuckLake 1.1 does not support the data_file_format option
+
+statement error
+CREATE TABLE dl.t_bad (id INTEGER) WITH (data_file_format = 'cparq')
+----
+DuckLake 1.1 does not support the data_file_format option
+
+statement ok
+CREATE TABLE dl.t (id INTEGER)
+
+statement error
+ALTER TABLE dl.t SET (data_file_format = 'cparq')
+----
+DuckLake 1.1 does not support the data_file_format option
+
+statement error
+ALTER TABLE dl.t RESET (data_file_format)
+----
+DuckLake 1.1 does not support the data_file_format option
+
+# A 1.1 catalog refuses non-Parquet file_format rows even when the format is registered
+statement ok
+INSERT INTO dl.t VALUES (1)
+
+statement ok
+UPDATE meta.ducklake_data_file SET file_format = 'cparq'
+
+statement error
+SELECT * FROM dl.t
+----
+Unsupported data file format: cparq
+
+# Restore to parquet and migrate to 2.0
+statement ok
+UPDATE meta.ducklake_data_file SET file_format = 'parquet'
+
+statement ok
+DETACH dl
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/file_format_version_gate.db' AS dl (
+    DATA_PATH '{TEST_DIR}/file_format_version_gate_data',
+    AUTOMATIC_MIGRATION TRUE,
+    DATA_INLINING_ROW_LIMIT 0
+)
+
+# After migration to 2.0, registered formats work
+statement ok
+CREATE TABLE dl.t2 (id INTEGER) WITH (data_file_format = 'cparq')
+
+statement ok
+INSERT INTO dl.t2 VALUES (42)
+
+query I
+SELECT * FROM dl.t2
+----
+42

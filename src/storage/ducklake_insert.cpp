@@ -10,6 +10,7 @@
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_field_data.hpp"
 #include "storage/ducklake_insert.hpp"
+#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_transaction.hpp"
@@ -26,6 +27,7 @@
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/execution/operator/order/physical_order.hpp"
+#include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -55,21 +57,21 @@ static optional_idx GetPartitionId(optional_ptr<DuckLakePartition> partition_dat
 }
 
 DuckLakeInsert::DuckLakeInsert(PhysicalPlan &physical_plan, const vector<LogicalType> &types, DuckLakeTableEntry &table,
-                               optional_idx partition_id_p, string encryption_key_p)
+                               optional_idx partition_id_p, string encryption_key_p, string file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 1), table(&table), schema(nullptr),
-      partition_id(partition_id_p), encryption_key(std::move(encryption_key_p)) {
+      partition_id(partition_id_p), encryption_key(std::move(encryption_key_p)), file_format(std::move(file_format_p)) {
 }
 
 DuckLakeInsert::DuckLakeInsert(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                SchemaCatalogEntry &schema, unique_ptr<BoundCreateTableInfo> info, string table_uuid_p,
                                string table_data_path_p, unique_ptr<DuckLakePartition> ctas_partition_data_p,
                                unique_ptr<DuckLakeSort> ctas_sort_data_p, map<string, string> ctas_table_options_p,
-                               string encryption_key_p)
+                               string encryption_key_p, string file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 1), table(nullptr), schema(&schema),
       info(std::move(info)), table_uuid(std::move(table_uuid_p)), table_data_path(std::move(table_data_path_p)),
       ctas_partition_data(std::move(ctas_partition_data_p)), ctas_sort_data(std::move(ctas_sort_data_p)),
       ctas_table_options(std::move(ctas_table_options_p)), partition_id(GetPartitionId(ctas_partition_data)),
-      encryption_key(std::move(encryption_key_p)) {
+      encryption_key(std::move(encryption_key_p)), file_format(std::move(file_format_p)) {
 }
 
 //===--------------------------------------------------------------------===//
@@ -157,7 +159,8 @@ static bool IsLeafColumnStats(const vector<Value> &col_stats) {
 }
 
 void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, DataChunk &chunk,
-                                     const string &encryption_key, optional_idx partition_id, bool set_snapshot_id) {
+                                     const string &encryption_key, optional_idx partition_id, bool set_snapshot_id,
+                                     const string &file_format) {
 	auto skipped_fields = global_state.table.GetSkippedStatsFields();
 	auto &field_data = global_state.table.GetFieldData();
 	auto snapshot_id_name = InternalColumnName(field_data, SNAPSHOT_ID_COLUMN);
@@ -165,9 +168,13 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 	for (idx_t r = 0; r < chunk.size(); r++) {
 		DuckLakeDataFile data_file;
 		data_file.file_name = chunk.GetValue(0, r).GetValue<string>();
+		data_file.format = file_format.empty() ? "parquet" : file_format;
 		data_file.row_count = chunk.GetValue(1, r).GetValue<idx_t>();
 		data_file.file_size_bytes = chunk.GetValue(2, r).GetValue<idx_t>();
-		data_file.footer_size = chunk.GetValue(3, r).GetValue<idx_t>();
+		auto footer_size_val = chunk.GetValue(3, r);
+		if (!footer_size_val.IsNull()) {
+			data_file.footer_size = footer_size_val.GetValue<idx_t>();
+		}
 		if (chunk.ColumnCount() > 6) {
 			auto extra_info = chunk.GetValue(6, r);
 			if (!extra_info.IsNull()) {
@@ -292,7 +299,7 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 
 SinkResultType DuckLakeInsert::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
-	AddWrittenFiles(global_state, chunk, encryption_key, partition_id);
+	AddWrittenFiles(global_state, chunk, encryption_key, partition_id, false, file_format);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -353,7 +360,8 @@ InsertionOrderPreservingMap<string> DuckLakeInsert::ParamsToString() const {
 //===--------------------------------------------------------------------===//
 // Plan
 //===--------------------------------------------------------------------===//
-CopyFunctionCatalogEntry &DuckLakeFunctions::GetCopyFunction(ClientContext &context, const Identifier &name) {
+CopyFunctionCatalogEntry &DuckLakeFunctions::GetCopyFunction(ClientContext &context, const Identifier &name,
+                                                             const string &extension_name) {
 	D_ASSERT(!name.empty());
 	auto &system_catalog = Catalog::GetSystemCatalog(context);
 
@@ -361,8 +369,9 @@ CopyFunctionCatalogEntry &DuckLakeFunctions::GetCopyFunction(ClientContext &cont
 	    context, QualifiedName(system_catalog.GetName(), Identifier::DefaultSchema(), name),
 	    OnEntryNotFound::RETURN_NULL);
 	if (!entry) {
+		auto ext = extension_name.empty() ? name.GetIdentifierName() : extension_name;
 		throw MissingExtensionException(
-		    "Could not load the copy function for %s. Try explicitly loading the %s extension", name, name);
+		    "Could not load the copy function for %s. Try explicitly loading the \"%s\" extension", name, ext);
 	}
 	return *entry;
 }
@@ -529,11 +538,50 @@ static void GeneratePartitionExpressions(ClientContext &context, DuckLakeCopyInp
 	}
 }
 
+//! Rebinds a prepared statement on every execution when an insert has session-dependent sort keys or a fixed filename
+class DuckLakeInsertRebindState : public ClientContextState {
+public:
+	static constexpr const char *KEY = "ducklake_insert_rebind";
+
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                          RebindQueryInfo current_rebind) override {
+		auto &physical_plan = info.prepared_statement.physical_plan;
+		if (physical_plan && RequiresRebind(physical_plan->Root())) {
+			return RebindQueryInfo::ATTEMPT_TO_REBIND;
+		}
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+
+private:
+	static bool RequiresRebind(const PhysicalOperator &op) {
+		auto insert = dynamic_cast<const DuckLakeInsert *>(&op);
+		if (insert && insert->requires_rebind) {
+			return true;
+		}
+		if (op.type == PhysicalOperatorType::MERGE_INTO) {
+			for (auto &action : op.Cast<PhysicalMergeInto>().actions) {
+				if (action->op && RequiresRebind(*action->op)) {
+					return true;
+				}
+			}
+		}
+		for (auto &child : op.GetChildren()) {
+			if (RequiresRebind(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
 DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckLakeCopyInput &copy_input) {
-	const auto &format = DuckLakeFileFormats::Parquet();
-	auto info = format.CreateCopyInfo(copy_input, WrittenFieldIds(*copy_input.field_data, copy_input.virtual_columns));
 	auto &catalog = copy_input.catalog;
 	DuckLakeOptionScope scope(copy_input.schema_id, copy_input.table_id, &copy_input.table_options);
+	auto format = catalog.GetDataFileFormat(DatabaseInstance::GetDatabase(context), copy_input.schema_id,
+	                                        copy_input.table_id, &copy_input.table_options);
+	catalog.CheckDataFileFormatEncryption(*format);
+	copy_input.file_format = format->GetName();
+	auto info = format->CreateCopyInfo(copy_input, WrittenFieldIds(*copy_input.field_data, copy_input.virtual_columns));
 	string per_thread_output_str;
 	bool per_thread_output = false;
 	if (catalog.TryGetConfigOption("per_thread_output", per_thread_output_str, scope)) {
@@ -541,7 +589,10 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	}
 	idx_t target_file_size = catalog.GetTargetFileSize(context, scope);
 
-	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(context, Identifier(info->format));
+	if (!format->GetExtensionName().empty()) {
+		ExtensionHelper::TryAutoLoadExtension(DatabaseInstance::GetDatabase(context), format->GetExtensionName());
+	}
+	auto &copy_fun = DuckLakeFunctions::GetCopyFunction(context, Identifier(info->format), format->GetExtensionName());
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	DuckLakeUtil::EnsureDirectoryExists(fs, copy_input.data_path);
@@ -564,7 +615,7 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto &copy = *result.copy;
 	copy.use_tmp_file = false;
 	copy.filename_pattern.SetFilenamePattern("ducklake-{uuidv7}");
-	format.ConfigureCopyToFile(copy_input, target_file_size, copy);
+	format->ConfigureCopyToFile(copy_input, target_file_size, copy);
 	if (GetPartitionId(copy_input.partition_data).IsValid()) {
 		copy.partition_output = true;
 		copy.write_empty_file = true;
@@ -573,9 +624,18 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 		copy.write_empty_file = false;
 	}
 	copy.file_path = PhysicalCopyToFile::GetTrimmedPath(context, copy_input.data_path);
-	copy.file_extension = format.GetFileExtension();
+	copy.file_extension = format->GetFileExtension();
 	copy.overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE;
 	copy.per_thread_output = per_thread_output;
+	if (copy.per_thread_output) {
+		// PhysicalCopyToFile::Sink opens the directory path as a file when !write_empty_file && !rotate
+		copy.write_empty_file = true;
+	}
+	if (!copy.rotate && !copy.partition_output && !copy.per_thread_output) {
+		copy.file_path = copy.filename_pattern.CreateFilename(fs, copy.file_path, copy.file_extension, 0);
+		copy_input.requires_rebind = true;
+		context.registered_state->GetOrCreate<DuckLakeInsertRebindState>(DuckLakeInsertRebindState::KEY);
+	}
 	copy.write_partition_columns = true;
 	copy.return_type = CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
 	copy.hive_file_pattern = catalog.UseHiveFilePattern(copy_input.encryption_key.empty(), scope);
@@ -618,9 +678,9 @@ PhysicalOperator &DuckLakeInsert::PlanCopyForInsert(ClientContext &context, Phys
 
 	copy.SetEstimatedCardinality(1);
 	copy.ResolveOperatorTypes();
-	auto &physical_copy = planner.CreatePlan(copy, *plan).Cast<PhysicalCopyToFile>();
-	if (copy_input.ordered_input) {
-		PreserveSortedOrder(physical_copy);
+	auto &physical_copy = planner.CreatePlan(copy, *plan);
+	if (copy_input.ordered_input && physical_copy.type == PhysicalOperatorType::COPY_TO_FILE) {
+		PreserveSortedOrder(physical_copy.Cast<PhysicalCopyToFile>());
 	}
 	return physical_copy;
 }
@@ -635,11 +695,11 @@ void DuckLakeInsert::PreserveSortedOrder(PhysicalCopyToFile &physical_copy) {
 }
 
 PhysicalOperator &DuckLakeInsert::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
-                                             DuckLakeTableEntry &table, string encryption_key) {
+                                             DuckLakeTableEntry &table, string encryption_key, string file_format) {
 	vector<LogicalType> return_types;
 	return_types.emplace_back(LogicalType::BIGINT);
 	return planner.Make<DuckLakeInsert>(return_types, table, GetPartitionId(table.GetPartitionData()),
-	                                    std::move(encryption_key));
+	                                    std::move(encryption_key), std::move(file_format));
 }
 
 string DuckLakeCatalog::GenerateEncryptionKey(ClientContext &context) const {
@@ -654,35 +714,6 @@ string DuckLakeCatalog::GenerateEncryptionKey(ClientContext &context) const {
 	EncryptionEngine::GenerateRandomKey(DatabaseInstance::GetDatabase(context), bytes, ENCRYPTION_KEY_SIZE);
 	return string(char_ptr_cast(bytes), ENCRYPTION_KEY_SIZE);
 }
-
-//! Rebinds a prepared statement on every execution if it inserts with sort keys that depend on the session
-class DuckLakeSortRebindState : public ClientContextState {
-public:
-	static constexpr const char *KEY = "ducklake_sort_rebind";
-
-	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
-	                                          RebindQueryInfo current_rebind) override {
-		auto &physical_plan = info.prepared_statement.physical_plan;
-		if (physical_plan && SortRequiresRebind(physical_plan->Root())) {
-			return RebindQueryInfo::ATTEMPT_TO_REBIND;
-		}
-		return RebindQueryInfo::DO_NOT_REBIND;
-	}
-
-private:
-	static bool SortRequiresRebind(const PhysicalOperator &op) {
-		auto insert = dynamic_cast<const DuckLakeInsert *>(&op);
-		if (insert && insert->sort_requires_rebind) {
-			return true;
-		}
-		for (auto &child : op.GetChildren()) {
-			if (SortRequiresRebind(child.get())) {
-				return true;
-			}
-		}
-		return false;
-	}
-};
 
 //! Wrap the pipeline in an ORDER BY on the sort keys, usable before the table entry exists (CTAS)
 static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planner, DuckLakeInsertPipeline &pipeline,
@@ -716,7 +747,7 @@ static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planne
 	// the sort keys are bound after the statement, so the statement cannot know that they need a rebind
 	if (binder->GetStatementProperties().always_require_rebind) {
 		pipeline.sort_requires_rebind = true;
-		context.registered_state->GetOrCreate<DuckLakeSortRebindState>(DuckLakeSortRebindState::KEY);
+		context.registered_state->GetOrCreate<DuckLakeInsertRebindState>(DuckLakeInsertRebindState::KEY);
 	}
 
 	// Convert BoundColumnRefExpression to BoundReferenceExpression for physical plan
@@ -756,11 +787,12 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context
 	return result;
 }
 
-PhysicalOperator &DuckLakeInsertPipeline::AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy) {
+PhysicalOperator &DuckLakeInsertPipeline::AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy,
+                                                       bool copy_requires_rebind) {
 	if (inline_data) {
 		inline_data->insert = insert.Cast<DuckLakeInsert>();
 	}
-	insert.Cast<DuckLakeInsert>().sort_requires_rebind = sort_requires_rebind;
+	insert.Cast<DuckLakeInsert>().requires_rebind = sort_requires_rebind || copy_requires_rebind;
 	insert.children.push_back(copy);
 	return insert;
 }
@@ -776,9 +808,10 @@ PhysicalOperator &DuckLakeVerifyNotNull::Plan(PhysicalPlanGenerator &planner, Du
                                               PhysicalOperator &plan) {
 	auto not_null_fields = table.GetNotNullFields();
 	vector<pair<idx_t, Identifier>> columns;
-	const auto &format = DuckLakeFileFormats::Parquet();
+	auto &catalog = table.ParentCatalog().Cast<DuckLakeCatalog>();
+	auto format = catalog.GetDataFileFormat(catalog.GetDatabase(), table);
 	for (auto &col : table.GetColumns().Physical()) {
-		if (!format.FileStatsShowNulls(col.Type()) && not_null_fields.count(col.Name())) {
+		if (!format->FileStatsShowNulls(col.Type()) && not_null_fields.count(col.Name())) {
 			columns.emplace_back(col.Physical().index, col.Name());
 		}
 	}
@@ -826,8 +859,9 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	DuckLakeCopyInput copy_input(context, ducklake_table);
 	copy_input.ordered_input = pipeline.sorted;
 	auto &physical_copy = DuckLakeInsert::PlanCopyForInsert(context, planner, copy_input, pipeline.root.get());
-	auto &insert = DuckLakeInsert::PlanInsert(context, planner, ducklake_table, std::move(copy_input.encryption_key));
-	return pipeline.AttachInsert(insert, physical_copy);
+	auto &insert = DuckLakeInsert::PlanInsert(context, planner, ducklake_table, std::move(copy_input.encryption_key),
+	                                          std::move(copy_input.file_format));
+	return pipeline.AttachInsert(insert, physical_copy, copy_input.requires_rebind);
 }
 
 PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
@@ -848,13 +882,15 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 	auto table_options = DuckLakeTableEntry::ParseTableOptions(
 	    context, *this, create_info.options, columns, *field_data, partition_data.get(), create_info.GetTableName());
 
+	DuckLakeTypes::CheckSupportedTypes(columns, GetDuckLakeVersion());
+	ValidateAndPinTableFormat(duck_schema.GetSchemaId(), TableIndex(), columns, table_options);
+
 	// No table id yet, so the WITH options stand in for the table scope
 	DuckLakeOptionScope scope(duck_schema.GetSchemaId(), TableIndex(), &table_options);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
 	    context, planner, plan, op.schema, columns, create_info.GetTableName(), sort_data.get(), SortOnInsert(scope),
 	    GetInliningLimit(context, create_info.GetTableName(), scope, columns));
 
-	DuckLakeTypes::CheckSupportedTypes(columns, GetDuckLakeVersion());
 	auto table_uuid = duck_transaction.GenerateUUID();
 	auto table_data_path =
 	    duck_schema.GenerateTableDataPath(table_uuid, create_info.GetTableName().GetIdentifierName());
@@ -864,11 +900,11 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 	copy_input.ordered_input = pipeline.sorted;
 	auto &physical_copy = DuckLakeInsert::PlanCopyForInsert(context, planner, copy_input, pipeline.root.get());
 
-	auto &insert =
-	    planner.Make<DuckLakeInsert>(op.types, op.schema, std::move(op.info), std::move(table_uuid),
-	                                 std::move(table_data_path), std::move(partition_data), std::move(sort_data),
-	                                 std::move(table_options), std::move(copy_input.encryption_key));
-	return pipeline.AttachInsert(insert, physical_copy);
+	auto &insert = planner.Make<DuckLakeInsert>(
+	    op.types, op.schema, std::move(op.info), std::move(table_uuid), std::move(table_data_path),
+	    std::move(partition_data), std::move(sort_data), std::move(table_options), std::move(copy_input.encryption_key),
+	    std::move(copy_input.file_format));
+	return pipeline.AttachInsert(insert, physical_copy, copy_input.requires_rebind);
 }
 
 } // namespace duckdb

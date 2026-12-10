@@ -85,6 +85,7 @@
         "test/sql/issues/issue_1090_orphan_auto_compact.test",
         "test/sql/issues/issue_1472_expire_open_transaction.test",
         "test/sql/remove_orphans/concurrent_insert_orphan_cleanup.test",
+        "test/sql/remove_orphans/custom_format_orphan.test",
         "test/sql/remove_orphans/mixed_paths.test",
         "test/sql/remove_orphans/non_canonical_data_path.test",
         "test/sql/remove_orphans/orphan_cleanup_open_transaction.test",
@@ -917,6 +918,7 @@
         "test/sql/encryption/encryption.test",
         "test/sql/encryption/encryption_attach_mismatch.test",
         "test/sql/encryption/partitioning_encryption.test",
+        "test/sql/file_format/data_file_format_encryption.test",
         "test/sql/list_files/list_files_encrypted.test",
         "test/sql/secrets/ducklake_secret_null_options.test",
         "test/sql/transaction/transaction_conflict_inlining.test"

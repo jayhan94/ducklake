@@ -1,5 +1,6 @@
 #include "storage/ducklake_multi_file_list.hpp"
 #include "storage/ducklake_multi_file_reader.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_delete_filter.hpp"
@@ -553,6 +554,24 @@ shared_ptr<BaseFileReader> DuckLakeMultiFileReader::CreateReader(ClientContext &
 	auto reader = TryCreateInlinedDataReader(file);
 	if (reader) {
 		return reader;
+	}
+	static const string PARQUET_FORMAT = "parquet";
+	const string &expected_format = read_info.file_format ? read_info.file_format->GetName() : PARQUET_FORMAT;
+	string actual_format;
+	if (file.extended_info && file.extended_info->TryGetOption("file_format", actual_format)) {
+		if (!StringUtil::CIEquals(actual_format, expected_format)) {
+			// Report an unregistered format as unsupported before reporting a format mismatch.
+			DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, actual_format);
+			throw NotImplementedException(
+			    "Mixed data file formats in a single table scan are not supported (table format \"%s\", file \"%s\" "
+			    "has format \"%s\")",
+			    expected_format, file.path, actual_format);
+		}
+	} else if (expected_format != "parquet") {
+		throw NotImplementedException(
+		    "Mixed data file formats in a single table scan are not supported (table format \"%s\", file \"%s\" "
+		    "has format \"parquet\")",
+		    expected_format, file.path);
 	}
 	return MultiFileReader::CreateReader(context, gstate, file, file_idx, bind_data);
 }

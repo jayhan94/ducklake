@@ -815,6 +815,14 @@ RESTMetadataManager::GetTableInsertions(DuckLakeTableEntry &table, DuckLakeSnaps
 	return std::move(GetTableChanges(table, start_snapshot, snapshot, "insertions", projection).insertions);
 }
 
+bool RESTMetadataManager::TableHasDataFiles(DuckLakeTableEntry &table) {
+	auto snapshot = transaction.GetSnapshot();
+	if (!GetFilesForTable(table, snapshot, nullptr, false).empty()) {
+		return true;
+	}
+	return !GetTableInsertions(table, DuckLakeSnapshot(0, 0, 0, 0), snapshot).empty();
+}
+
 vector<DuckLakeDeleteScanEntry>
 RESTMetadataManager::GetTableDeletions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot,
                                        DuckLakeSnapshot snapshot, bool include_local_changes,
@@ -873,6 +881,19 @@ void RESTMetadataManager::OnCreateTable(DuckLakeSchemaEntry &schema, const Creat
 	}
 	for (auto &option : info.options) {
 		request.options[option.first] = option.second->ToString();
+	}
+	auto pinned_format = table.GetTableOptions().find("data_file_format");
+	if (pinned_format != table.GetTableOptions().end()) {
+		bool has_format_option = false;
+		for (auto &option : request.options) {
+			if (StringUtil::CIEquals(option.first, "data_file_format")) {
+				has_format_option = true;
+				break;
+			}
+		}
+		if (!has_format_option) {
+			request.options["data_file_format"] = Value(pinned_format->second).ToSQLString();
+		}
 	}
 	if (!table.comment.IsNull()) {
 		request.comment = table.comment.ToString();

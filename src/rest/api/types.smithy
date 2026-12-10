@@ -562,6 +562,9 @@ structure FileData {
     /// The format of the file.
     format: FileFormat = "parquet"
 
+    /// The format of a data file.
+    data_format: String = "parquet"
+
     /// The number of rows of the file. For a delete file: the number of deleted rows.
     row_count: UInt64
 
@@ -735,6 +738,10 @@ structure DataFile {
     @required
     @cppMember("file_name")
     path: DataPath
+
+    /// The format of the data file.
+    @cppMember("format")
+    file_format: String = "parquet"
 
     /// The number of rows.
     @required

@@ -534,6 +534,7 @@ public:
 	virtual vector<DuckLakeFileListEntry>
 	GetTableInsertions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot, DuckLakeSnapshot snapshot,
 	                   optional_ptr<const vector<DuckLakeProjectedColumn>> projection = nullptr);
+	virtual bool TableHasDataFiles(DuckLakeTableEntry &table);
 	virtual vector<DuckLakeDeleteScanEntry>
 	GetTableDeletions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot, DuckLakeSnapshot snapshot,
 	                  bool include_local_changes = true,

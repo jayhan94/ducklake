@@ -1,0 +1,217 @@
+# name: test/sql/file_format/register_file_format.test
+# description: Validate ducklake_register_file_format descriptors, replace semantics, and missing extension errors
+# group: [file_format]
+
+require ducklake
+
+require parquet
+
+# NULL arguments are rejected
+statement error
+CALL ducklake_register_file_format(NULL, '{}')
+----
+does not accept NULL arguments
+
+statement error
+CALL ducklake_register_file_format('x', NULL)
+----
+does not accept NULL arguments
+
+statement error
+CALL ducklake_register_file_format('x', '{}', replace := NULL)
+----
+The replace option must be a non-null boolean
+
+# Built-in parquet format cannot be overridden in any case
+foreach name parquet PARQUET Parquet
+
+statement error
+CALL ducklake_register_file_format('{name}', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "parquet"}')
+----
+DuckLake has a built-in data file format of this name
+
+endloop
+
+# Invalid format names
+statement error
+CALL ducklake_register_file_format('', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext"}')
+----
+format name must contain only letters
+
+statement error
+CALL ducklake_register_file_format('bad/name', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext"}')
+----
+format name must contain only letters
+
+# Invalid JSON and structure
+statement error
+CALL ducklake_register_file_format('x', '{')
+----
+Failed to register DuckLake file format "x": invalid JSON
+
+statement error
+CALL ducklake_register_file_format('x', '[]')
+----
+the format descriptor must be a JSON object
+
+statement error
+CALL ducklake_register_file_format('x', '{"unknown_key": 1}')
+----
+unknown field "unknown_key"
+
+# Missing required fields
+statement error
+CALL ducklake_register_file_format('x', '{"copy_function": "parquet", "file_extension": "ext"}')
+----
+missing required field "scan_function"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "file_extension": "ext"}')
+----
+missing required field "copy_function"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet"}')
+----
+missing required field "file_extension"
+
+# Invalid file_extension
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": ".ext"}')
+----
+"file_extension" must contain only letters
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": ""}')
+----
+"file_extension" cannot be empty
+
+# Encryption requires encryption_option
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "supports_encryption": true}')
+----
+"supports_encryption" requires a non-empty "encryption_option"
+
+# Invalid field types and nested fields
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "supports_file_rotation": "yes"}')
+----
+"supports_file_rotation" must be a boolean
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "unsupported_types": ["NOT_A_TYPE"]}')
+----
+unknown type "NOT_A_TYPE"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "stats_show_nulls": {"unknown": true}}')
+----
+unknown field "stats_show_nulls.unknown"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "scan_parameters": {"a": []}}')
+----
+"scan_parameters.a" must be a scalar JSON value
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"bad_prefix": {"copy_option": "c"}}}')
+----
+table option "bad_prefix" must start with "x_"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"x_opt": {}}}')
+----
+table option "x_opt" is missing required field "copy_option"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"x_opt": {"copy_option": "c", "type": "BLOB"}}}')
+----
+unsupported option type "BLOB"
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"x_opt": {"copy_option": "c", "type": "BIGINT", "allowed_values": ["1"]}}}')
+----
+"allowed_values" is only supported for VARCHAR table options
+
+statement error
+CALL ducklake_register_file_format('x', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"x_opt": {"copy_option": "c", "type": "BIGINT", "allowed_values": []}}}')
+----
+"allowed_values" is only supported for VARCHAR table options
+
+# Built-in and cross-format table option collisions are rejected
+statement error
+CALL ducklake_register_file_format('data', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"data_inlining_row_limit": {"copy_option": "c"}}}')
+----
+table option "data_inlining_row_limit" conflicts with a built-in DuckLake option
+
+statement ok
+CALL ducklake_register_file_format('fmt', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"fmt_sub_opt": {"copy_option": "c"}}}')
+
+statement error
+CALL ducklake_register_file_format('fmt_sub', '{"scan_function": "parquet_scan", "copy_function": "parquet", "file_extension": "ext", "table_options": {"fmt_sub_opt": {"copy_option": "c"}}}')
+----
+table option "fmt_sub_opt" is already registered by file format "fmt"
+
+# Register a format backed by a missing extension / missing functions
+statement ok
+CALL ducklake_register_file_format('missing_fmt', '{
+    "extension": "nonexistent_format_ext",
+    "file_extension": "mfmt",
+    "scan_function": "read_nonexistent_format",
+    "copy_function": "nonexistent_format_copy"
+}')
+
+# replace := false keeps the existing registration
+statement ok
+CALL ducklake_register_file_format('missing_fmt', '{
+    "extension": "parquet",
+    "file_extension": "mfmt",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet"
+}', replace := false)
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/register_file_format.db' AS dl (DATA_PATH '{TEST_DIR}/register_file_format_data', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t (id INTEGER) WITH (data_file_format = 'missing_fmt')
+
+# Writing fails cleanly with MissingExtensionException naming the extension
+statement error
+INSERT INTO dl.t VALUES (1)
+----
+Could not load the copy function for "nonexistent_format_copy". Try explicitly loading the "nonexistent_format_ext" extension
+
+# Reading fails cleanly with MissingExtensionException naming the extension
+statement error
+SELECT * FROM dl.t
+----
+Could not load the scan function "read_nonexistent_format" for data file format "missing_fmt". Try explicitly loading the nonexistent_format_ext extension
+
+# Adding external files is not supported for registered formats
+statement ok
+COPY (SELECT 1 AS id) TO '{TEST_DIR}/external.parquet' (FORMAT parquet)
+
+statement error
+CALL ducklake_add_data_files('dl', 't', '{TEST_DIR}/external.parquet')
+----
+Adding external "missing_fmt" data files via ducklake_add_data_files is not supported
+
+# replace := true replaces the registration with working built-in functions
+statement ok
+CALL ducklake_register_file_format('missing_fmt', '{
+    "extension": "parquet",
+    "file_extension": "mfmt",
+    "scan_function": "parquet_scan",
+    "copy_function": "parquet",
+    "field_ids_option": "field_ids",
+    "supports_file_rotation": true
+}', replace := true)
+
+statement ok
+INSERT INTO dl.t VALUES (42)
+
+query I
+SELECT * FROM dl.t
+----
+42

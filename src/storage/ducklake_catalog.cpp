@@ -1,4 +1,5 @@
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "rest/ducklake_rest_client.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -1400,6 +1401,56 @@ idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, const DuckLakeO
 		return DBConfig::ParseMemoryLimitOrMaximum(setting_val.ToString());
 	}
 	return GetConfigOption<idx_t>("target_file_size", scope, DEFAULT_TARGET_FILE_SIZE);
+}
+
+void DuckLakeCatalog::CheckDataFileFormatEncryption(const DuckLakeFileFormat &format) const {
+	if (IsEncrypted() && !format.SupportsEncryption()) {
+		throw NotImplementedException(
+		    "Data file format \"%s\" does not support encryption in an encrypted DuckLake catalog", format.GetName());
+	}
+}
+
+string DuckLakeCatalog::GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
+                                              optional_ptr<const map<string, string>> table_options) const {
+	string format_name;
+	if (!TryGetConfigOption("data_file_format", format_name, DuckLakeOptionScope(schema_id, table_id, table_options)) ||
+	    format_name.empty()) {
+		return "parquet";
+	}
+	return StringUtil::Lower(format_name);
+}
+
+shared_ptr<const DuckLakeFileFormat>
+DuckLakeCatalog::GetDataFileFormat(DatabaseInstance &db, SchemaIndex schema_id, TableIndex table_id,
+                                   optional_ptr<const map<string, string>> table_options) const {
+	auto format_name = GetDataFileFormatName(schema_id, table_id, table_options);
+	if (format_name == "parquet") {
+		return DuckLakeFileFormats::ParquetPtr();
+	}
+	if (!SupportsCustomDataFileFormats()) {
+		ThrowUnsupportedByVersion(GetDuckLakeVersion(), "non-Parquet data file formats");
+	}
+	return DuckLakeFileFormats::Get(db).GetFormat(db, format_name);
+}
+
+shared_ptr<const DuckLakeFileFormat> DuckLakeCatalog::GetDataFileFormat(DatabaseInstance &db,
+                                                                        const DuckLakeTableEntry &table) const {
+	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
+	return GetDataFileFormat(db, schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions());
+}
+
+shared_ptr<const DuckLakeFileFormat> DuckLakeCatalog::ValidateAndPinTableFormat(SchemaIndex schema_id,
+                                                                                TableIndex table_id,
+                                                                                const ColumnList &columns,
+                                                                                map<string, string> &table_options) {
+	auto format = GetDataFileFormat(GetDatabase(), schema_id, table_id, &table_options);
+	if (format->GetName() != "parquet" && !table_options.count("data_file_format")) {
+		// pin non-Parquet tables to their creation-time format
+		table_options["data_file_format"] = format->GetName();
+	}
+	CheckDataFileFormatEncryption(*format);
+	format->CheckSupportedTypes(columns);
+	return format;
 }
 
 idx_t DuckLakeCatalog::GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table) {

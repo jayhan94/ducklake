@@ -52,9 +52,15 @@ struct DuckLakeColumnScan {
 
 	DuckLakeColumnScan(ClientContext &context, DuckLakeTransaction &transaction, DuckLakeTableEntry &table,
 	                   const ColumnDefinition &col) {
-		function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db);
-		function.function_info = DuckLakeFunctionInfo::Create(table, transaction, transaction.GetSnapshot());
-		bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function);
+		auto &catalog = table.ParentCatalog().Cast<DuckLakeCatalog>();
+		auto format = catalog.GetDataFileFormat(*context.db, table);
+		auto on_not_found =
+		    format->GetName() == "parquet" ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
+		function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db, *format, on_not_found);
+		auto function_info = DuckLakeFunctionInfo::Create(table, transaction, transaction.GetSnapshot());
+		function_info->file_format = format;
+		function.function_info = std::move(function_info);
+		bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function, *format);
 
 		vector<ColumnIndex> column_ids;
 		column_ids.emplace_back(col.Logical().index);
@@ -99,7 +105,20 @@ void VerifyNoNullValues(ClientContext &context, DuckLakeTransaction &transaction
 constexpr column_t DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID;
 
 void DuckLakeTableEntry::CheckSupportedType(const LogicalType &type) {
-	DuckLakeTypes::CheckSupportedType(type, ParentCatalog().Cast<DuckLakeCatalog>().GetDuckLakeVersion());
+	auto &catalog = ParentCatalog().Cast<DuckLakeCatalog>();
+	DuckLakeTypes::CheckSupportedType(type, catalog.GetDuckLakeVersion());
+	auto format = catalog.GetDataFileFormat(catalog.GetDatabase(), *this);
+	format->CheckSupportedType(type);
+}
+
+bool DuckLakeTableEntry::HasDataFiles(DuckLakeTransaction &transaction) {
+	if (!transaction.GetTransactionLocalFiles(GetTableId()).empty()) {
+		return true;
+	}
+	if (IsTransactionLocal()) {
+		return false;
+	}
+	return transaction.GetMetadataManager().TableHasDataFiles(*this);
 }
 
 DuckLakeTableEntry::DuckLakeTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
@@ -302,10 +321,15 @@ TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique
 	throw InternalException("DuckLakeTableEntry::GetScanFunction called without entry lookup info");
 }
 
-unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &context, BoundTableFunction &function) {
+unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &context, BoundTableFunction &function,
+                                                             const DuckLakeFileFormat &format) {
+	if (!function.bind) {
+		auto ext = format.GetExtensionName().empty() ? format.GetName() : format.GetExtensionName();
+		throw MissingExtensionException("ducklake_scan requires the %s extension to be loaded", ext);
+	}
 	vector<Value> inputs {Value("")};
 	named_argument_map_t param_map;
-	DuckLakeFileFormats::Parquet().AddScanParameters(param_map);
+	format.AddScanParameters(param_map);
 	vector<LogicalType> return_types;
 	vector<Identifier> input_table_names;
 	TableFunctionRef empty_ref;
@@ -319,9 +343,10 @@ unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &cont
 
 //! The same for a function that is not bound yet: the bind sees it as a bound call would, and nothing is read back
 //! off it afterwards
-unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &context, const TableFunction &function) {
+unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &context, const TableFunction &function,
+                                                             const DuckLakeFileFormat &format) {
 	BoundTableFunction bound_function(function);
-	return BindDuckLakeScan(context, bound_function);
+	return BindDuckLakeScan(context, bound_function, format);
 }
 
 TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data,
@@ -338,17 +363,22 @@ TableFunction DuckLakeTableEntry::GetScanFunction(ClientContext &context, unique
 
 TableFunction DuckLakeTableEntry::GetScanFunctionById(ClientContext &context, unique_ptr<FunctionData> &bind_data,
                                                       const EntryLookupInfo &lookup_info) {
-	auto function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db);
+	auto &catalog = ParentCatalog().Cast<DuckLakeCatalog>();
+	auto format = catalog.GetDataFileFormat(*context.db, *this);
+	auto on_not_found =
+	    format->GetName() == "parquet" ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
+	auto function = DuckLakeFunctions::GetDuckLakeScanFunction(*context.db, *format, on_not_found);
 	auto &transaction = DuckLakeTransaction::Get(context, ParentCatalog());
 	auto function_info =
 	    DuckLakeFunctionInfo::Create(*this, transaction, transaction.GetSnapshot(lookup_info.GetAtClause()));
 	function_info->include_local_changes = !lookup_info.GetAtClause();
+	function_info->file_format = format;
 	function.function_info = std::move(function_info);
 	if (!lookup_info.GetAtClause() && transaction.IsDeleted(*this)) {
 		throw BinderException("Table with name %s does not exist", name);
 	}
 
-	bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function);
+	bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function, *format);
 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
 	multi_file_bind_data.virtual_columns = GetVirtualColumns();
 
@@ -692,7 +722,8 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	// the stats only rule out NULL values when they count no NULL in the committed rows
 	bool stats_show_no_nulls = false;
 	auto stats = GetTableStats(transaction);
-	if (stats && DuckLakeFileFormats::Parquet().FileStatsShowNulls(col.Type())) {
+	auto format = ParentCatalog().Cast<DuckLakeCatalog>().GetDataFileFormat(*context.db, *this);
+	if (stats && format->FileStatsShowNulls(col.Type())) {
 		auto column_stats = stats->column_stats.find(field_id.GetFieldIndex());
 		if (column_stats != stats->column_stats.end()) {
 			auto &col_stats = column_stats->second;
@@ -1378,6 +1409,14 @@ DuckLakeTableEntry::ParseTableOptions(ClientContext &context, DuckLakeCatalog &c
 			option_value = ResolveSkippedStatsColumns(columns, field_data, partition_data, table_name, value);
 		} else if (option == "data_inlining_row_limit" && std::stoull(option_value) > 0) {
 			DuckLakeUtil::ValidateCanEnableInlining(columns, catalog, table_name);
+		} else if (option == "data_file_format") {
+			if (!catalog.SupportsCustomDataFileFormats()) {
+				ThrowUnsupportedByVersion(catalog.GetDuckLakeVersion(), "the data_file_format option");
+			}
+			auto format = DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, option_value);
+			option_value = format->GetName();
+			catalog.CheckDataFileFormatEncryption(*format);
+			format->CheckSupportedTypes(columns);
 		}
 		result[option] = std::move(option_value);
 	}
@@ -1389,6 +1428,15 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	auto &ducklake_catalog = ParentCatalog().Cast<DuckLakeCatalog>();
 	auto options = ParseTableOptions(context, ducklake_catalog, info.table_options, GetColumns(), GetFieldData(),
 	                                 GetPartitionData().get(), name);
+	auto format_entry = options.find("data_file_format");
+	if (format_entry != options.end()) {
+		auto schema_id = ParentSchema().Cast<DuckLakeSchemaEntry>().GetSchemaId();
+		auto current_format = ducklake_catalog.GetDataFileFormatName(schema_id, GetTableId(), &table_options);
+		if (!StringUtil::CIEquals(current_format, format_entry->second) && HasDataFiles(transaction)) {
+			throw InvalidInputException(
+			    "Cannot change data_file_format on table %s because it already contains data files", name);
+		}
+	}
 	if (duckdb::IsTransactionLocal(GetTableId())) {
 		for (auto &entry : options) {
 			table_options[entry.first] = entry.second;
@@ -1411,10 +1459,25 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	vector<string> options;
 	for (auto &entry : info.table_options) {
 		auto option = StringUtil::Lower(entry.GetIdentifierName());
-		DuckLakeUtil::ValidateConfigOptionName(option);
+		DuckLakeUtil::ValidateConfigOptionName(context, option);
 		DuckLakeUtil::ValidateConfigOptionScope(option, false, true);
 		if (option == "data_inlining_row_limit" && ducklake_catalog.DataInliningRowLimit(context, GetSchemaId()) > 0) {
 			DuckLakeUtil::ValidateCanEnableInlining(GetColumns(), ducklake_catalog, name);
+		} else if (option == "data_file_format") {
+			if (!ducklake_catalog.SupportsCustomDataFileFormats()) {
+				ThrowUnsupportedByVersion(ducklake_catalog.GetDuckLakeVersion(), "the data_file_format option");
+			}
+			if (HasDataFiles(transaction)) {
+				throw InvalidInputException(
+				    "Cannot change data_file_format on table %s because it already contains data files", name);
+			}
+			auto current_format = ducklake_catalog.GetDataFileFormatName(GetSchemaId(), GetTableId(), &table_options);
+			auto inherited_format = ducklake_catalog.GetDataFileFormatName(GetSchemaId(), TableIndex());
+			if (!StringUtil::CIEquals(current_format, inherited_format)) {
+				auto format = DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, inherited_format);
+				ducklake_catalog.CheckDataFileFormatEncryption(*format);
+				format->CheckSupportedTypes(GetColumns());
+			}
 		}
 		options.push_back(std::move(option));
 	}

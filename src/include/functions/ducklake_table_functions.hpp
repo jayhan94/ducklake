@@ -170,6 +170,11 @@ public:
 	DuckLakeRegisterMetadataProfileFunction();
 };
 
+class DuckLakeRegisterFileFormatFunction : public TableFunction {
+public:
+	DuckLakeRegisterFileFormatFunction();
+};
+
 class DuckLakeCreateTagFunction : public TableFunction {
 public:
 	DuckLakeCreateTagFunction();
