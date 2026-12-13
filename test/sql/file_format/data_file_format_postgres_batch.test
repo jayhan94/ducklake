@@ -71,3 +71,21 @@ query I
 SELECT id FROM dl.new_table
 ----
 6
+
+# Custom formats pin the table option, so create an unpinned Parquet table first.
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'parquet')
+
+statement ok
+CREATE TABLE dl.history AS SELECT 7 AS id
+
+statement ok
+CALL ducklake_create_branch('dl', 'before_drop')
+
+statement ok
+DROP TABLE dl.history
+
+statement error
+CALL ducklake_set_option('dl', 'data_file_format', 'batch_parquet')
+----
+Cannot change data_file_format on table history because it already contains data files

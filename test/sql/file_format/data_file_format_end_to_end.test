@@ -718,3 +718,37 @@ query I
 SELECT id FROM race_dl.alt.new_table
 ----
 2
+
+# A dropped table's files still constrain defaults while snapshots or branches can read them.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/format_retained.db' AS retained (DATA_PATH '{TEST_DIR}/format_retained_data', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE retained.history AS SELECT 42 AS i
+
+statement ok
+CALL ducklake_create_branch('retained', 'before_drop')
+
+statement ok
+DROP TABLE retained.history
+
+statement error
+CALL ducklake_set_option('retained', 'data_file_format', 'cparq')
+----
+Cannot change data_file_format on table history because it already contains data files
+
+statement error
+CALL ducklake_set_option('retained', 'data_file_format', 'cparq', schema => 'main')
+----
+Cannot change data_file_format on table history because it already contains data files
+
+statement ok
+DETACH retained
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/format_retained.db' AS before_drop (DATA_PATH '{TEST_DIR}/format_retained_data', BRANCH 'before_drop')
+
+query I
+SELECT i FROM before_drop.history
+----
+42
