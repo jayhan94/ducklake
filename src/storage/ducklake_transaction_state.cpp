@@ -2920,15 +2920,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			}
 		} else if (context.query_metadata) {
 			// Verify committed table formats still match written files in case data_file_format changed concurrently.
-			unordered_set<idx_t> created_table_ids;
-			for (const auto &tbl : new_tables_result) {
-				created_table_ids.insert(tbl.id.index);
-			}
 			unordered_map<idx_t, string> written_formats;
 			for (const auto &file : files) {
-				if (created_table_ids.count(file.table_id.index)) {
-					continue;
-				}
 				auto fmt = file.format.empty() ? string("parquet") : StringUtil::Lower(file.format);
 				auto entry = written_formats.find(file.table_id.index);
 				if (entry == written_formats.end()) {
@@ -2944,11 +2937,20 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			}
 			if (!written_formats.empty() && format_check.empty()) {
 				auto format_config = load_data_file_format_config();
+				// New tables and their options are not visible to this query until the batch executes.
+				for (const auto &option : committed_table_options) {
+					if (option.option.key == "data_file_format") {
+						format_config.table_formats[option.table_id.index] = StringUtil::Lower(option.option.value);
+					}
+				}
 				unordered_map<idx_t, idx_t> table_schemas;
 				if (!format_config.schema_formats.empty()) {
+					for (const auto &table : new_tables_result) {
+						table_schemas.emplace(table.id.index, table.schema_id.index);
+					}
 					vector<string> id_list;
 					for (const auto &entry : written_formats) {
-						if (!format_config.table_formats.count(entry.first)) {
+						if (!format_config.table_formats.count(entry.first) && !table_schemas.count(entry.first)) {
 							id_list.push_back(to_string(entry.first));
 						}
 					}

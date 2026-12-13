@@ -688,3 +688,33 @@ JOIN "__ducklake_metadata_dl".ducklake_table t USING (table_id)
 WHERE t.table_name = 'prep_rollback'
 ----
 parquet
+
+# A new table with staged files cannot publish under a different inherited format.
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/{BASE_TEST_NAME}_create_race.db' AS race_dl
+    (DATA_PATH '{TEST_DIR}/{BASE_TEST_NAME}_create_race_data', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE SCHEMA race_dl.alt
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE race_dl.alt.new_table AS SELECT 1 AS id
+
+statement ok con2
+CALL ducklake_set_option('race_dl', 'data_file_format', 'cparq', schema => 'alt')
+
+statement error con1
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+statement ok
+CREATE TABLE race_dl.alt.new_table AS SELECT 2 AS id
+
+query I
+SELECT id FROM race_dl.alt.new_table
+----
+2

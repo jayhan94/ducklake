@@ -48,3 +48,26 @@ query I
 SELECT id FROM dl.t
 ----
 2
+
+# The batch checks a new unpinned table against the concurrently committed default.
+statement ok writer
+BEGIN
+
+statement ok writer
+CREATE TABLE dl.new_table AS SELECT 5 AS id
+
+statement ok changer
+CALL ducklake_set_option('dl', 'data_file_format', 'batch_parquet')
+
+statement error writer
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+statement ok
+CREATE TABLE dl.new_table AS SELECT 6 AS id
+
+query I
+SELECT id FROM dl.new_table
+----
+6
