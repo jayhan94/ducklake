@@ -1266,7 +1266,23 @@ void DuckLakeCatalog::OnDetach(ClientContext &context) {
 }
 
 optional_idx DuckLakeCatalog::GetCatalogVersion(ClientContext &context) {
-	return DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
+	auto schema_version = DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
+	if (!file_format_changed.load()) {
+		return schema_version;
+	}
+	lock_guard<mutex> guard(config_lock);
+	if (!file_format_plan_version || file_format_plan_schema_version != schema_version) {
+		file_format_plan_schema_version = schema_version;
+		file_format_plan_version = GetNewUncommittedCatalogVersion();
+	}
+	return file_format_plan_version;
+}
+
+void DuckLakeCatalog::InvalidateFileFormatPlans(const string &option) {
+	if (option == "data_file_format") {
+		file_format_plan_version = 0;
+		file_format_changed.store(true);
+	}
 }
 
 static option_map_t &GetOptionScope(DuckLakeOptions &options, const DuckLakeConfigOption &option) {
@@ -1295,6 +1311,9 @@ DuckLakeConfigOptionUndo DuckLakeCatalog::SetConfigOption(const DuckLakeConfigOp
 	auto &scope = GetOptionScope(options, option);
 	auto undo = GetConfigOptionUndo(scope, option);
 	scope[option.option.key] = option.option.value;
+	if (!undo.was_set || undo.previous_value != option.option.value) {
+		InvalidateFileFormatPlans(option.option.key);
+	}
 	return undo;
 }
 
@@ -1303,7 +1322,9 @@ DuckLakeConfigOptionUndo DuckLakeCatalog::ResetConfigOption(const DuckLakeConfig
 	auto &scope = GetOptionScope(options, option);
 	auto undo = GetConfigOptionUndo(scope, option);
 	undo.reset = true;
-	scope.erase(option.option.key);
+	if (scope.erase(option.option.key)) {
+		InvalidateFileFormatPlans(option.option.key);
+	}
 	return undo;
 }
 
@@ -1314,6 +1335,7 @@ void DuckLakeCatalog::UndoConfigOption(const DuckLakeConfigOptionUndo &undo) {
 	if (undo.reset) {
 		if (entry == scope.end() && undo.was_set) {
 			scope[undo.option.option.key] = undo.previous_value;
+			InvalidateFileFormatPlans(undo.option.option.key);
 		}
 		return;
 	}
@@ -1322,10 +1344,14 @@ void DuckLakeCatalog::UndoConfigOption(const DuckLakeConfigOptionUndo &undo) {
 		return;
 	}
 	if (undo.was_set) {
+		if (entry->second == undo.previous_value) {
+			return;
+		}
 		entry->second = undo.previous_value;
 	} else {
 		scope.erase(entry);
 	}
+	InvalidateFileFormatPlans(undo.option.option.key);
 }
 
 template <class SCOPE_MAP, class SCOPE_ID>

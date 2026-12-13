@@ -630,3 +630,61 @@ query I
 SELECT id FROM dl.conc_fmt_tbl
 ----
 42
+
+# A format option changes how an already prepared insert must write its files.
+statement ok
+CREATE TABLE dl.prep_switch (id INTEGER) WITH (data_file_format = 'parquet')
+
+statement ok
+PREPARE prep_switch AS INSERT INTO dl.prep_switch VALUES (?)
+
+statement ok
+ALTER TABLE dl.prep_switch SET (data_file_format = 'cparq')
+
+statement ok
+EXECUTE prep_switch(73)
+
+query I
+SELECT id FROM dl.prep_switch
+----
+73
+
+query T
+SELECT f.file_format FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t USING (table_id)
+WHERE t.table_name = 'prep_switch'
+----
+cparq
+
+statement ok
+CREATE TABLE dl.prep_rollback (id INTEGER) WITH (data_file_format = 'parquet')
+
+statement ok
+PREPARE prep_rollback AS INSERT INTO dl.prep_rollback VALUES (?)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE dl.prep_rollback SET (data_file_format = 'cparq')
+
+statement ok
+EXECUTE prep_rollback(11)
+
+statement ok
+ROLLBACK
+
+statement ok
+EXECUTE prep_rollback(19)
+
+query I
+SELECT id FROM dl.prep_rollback
+----
+19
+
+query T
+SELECT f.file_format FROM "__ducklake_metadata_dl".ducklake_data_file f
+JOIN "__ducklake_metadata_dl".ducklake_table t USING (table_id)
+WHERE t.table_name = 'prep_rollback'
+----
+parquet

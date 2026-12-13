@@ -570,6 +570,9 @@ private:
 	void AssignStableOid(CatalogEntry &entry, idx_t id);
 
 private:
+	//! Invalidates prepared readers and writers after a format option changes; caller holds config_lock.
+	void InvalidateFileFormatPlans(const string &option);
+
 	//! The oid of each loaded or committed entry
 	mutex entry_oids_lock;
 	ducklake_entry_oids_t entry_oids;
@@ -580,6 +583,10 @@ private:
 	optional_idx loaded_name_map_index;
 	//! The configuration lock
 	mutable mutex config_lock;
+	//! Option-only transactions do not advance the snapshot schema version.
+	atomic<bool> file_format_changed {false};
+	idx_t file_format_plan_version = 0;
+	idx_t file_format_plan_schema_version = 0;
 	//! The DuckLake options
 	DuckLakeOptions options;
 	//! The path separator

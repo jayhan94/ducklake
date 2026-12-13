@@ -95,6 +95,8 @@ struct DuckLakeCommitContext {
 	// LCOV_EXCL_STOP
 	//! Runs a metadata-DB query during post-commit cleanup.
 	std::function<unique_ptr<QueryResult>(string)> query_metadata;
+	//! Optional validation in the metadata commit batch, before files are inserted.
+	std::function<string(const unordered_map<idx_t, string> &)> validate_data_file_formats_sql;
 	//! The data path of a table the transaction snapshot sees, empty if the caller does not know it
 	std::function<string(TableIndex)> get_table_path = [](TableIndex) {
 		return string();

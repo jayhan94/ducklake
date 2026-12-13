@@ -1797,6 +1797,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	context.query_metadata_with_snapshot = [&](DuckLakeSnapshot s, string q) {
 		return metadata_manager->Query(s, q);
 	};
+	context.validate_data_file_formats_sql = [&](const unordered_map<idx_t, string> &written_formats) {
+		return metadata_manager->ValidateDataFileFormatsSql(written_formats);
+	};
 	context.try_append_data_files = [&](DuckLakeSnapshot &snapshot, const vector<DuckLakeFileInfo> &files,
 	                                    const vector<DuckLakeTableInfo> &new_tables) {
 		return metadata_manager->TryAppendDataFiles(snapshot, files, new_tables);

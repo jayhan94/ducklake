@@ -1,0 +1,50 @@
+# name: test/sql/file_format/data_file_format_postgres_batch.test
+# description: PostgreSQL must reject a staged file when its format changes before the commit batch
+# group: [file_format]
+
+require-env DUCKLAKE_CI
+
+require-env DUCKLAKE_CONNECTION postgres:dbname=ducklakedb
+
+require ducklake
+
+require parquet
+
+require postgres_scanner
+
+statement ok
+CALL ducklake_register_file_format('batch_parquet', '{"extension":"parquet","file_extension":"bpq","scan_function":"parquet_scan","copy_function":"parquet","field_ids_option":"field_ids"}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{TEST_DIR}/{BASE_TEST_NAME}_files',
+    METADATA_SCHEMA 'ff_batch_{UUID}', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t (id INTEGER)
+
+statement ok writer
+BEGIN
+
+statement ok writer
+INSERT INTO dl.t VALUES (1)
+
+statement ok changer
+ALTER TABLE dl.t SET (data_file_format = 'batch_parquet')
+
+statement error writer
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+query II
+SELECT (SELECT count(*) FROM dl.t), (SELECT count(*) FROM ducklake_list_files('dl','t'))
+----
+0	0
+
+statement ok
+INSERT INTO dl.t VALUES (2)
+
+query I
+SELECT id FROM dl.t
+----
+2

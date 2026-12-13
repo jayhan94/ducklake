@@ -495,6 +495,32 @@ string PostgresMetadataManager::ConfigOptionLockSql() const {
 	return "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = value WHERE key = 'version' AND scope IS NULL;\n";
 }
 
+string PostgresMetadataManager::ValidateDataFileFormatsSql(const unordered_map<idx_t, string> &written_formats) const {
+	vector<string> values;
+	for (const auto &entry : written_formats) {
+		values.push_back(StringUtil::Format("(%llu, %s)", entry.first, SQLString(entry.second)));
+	}
+	// This runs after the commit's snapshot and ID guards in the same PostgreSQL batch as the INSERTs.
+	// A mismatch aborts the metadata transaction instead of publishing a file of the wrong format.
+	return StringUtil::Format(R"(
+SELECT CAST(COALESCE((
+    SELECT 'Transaction conflict - data_file_format for table ' || writes.table_id || ' changed concurrently'
+    FROM (VALUES %s) writes(table_id, file_format)
+    WHERE writes.file_format <> COALESCE(
+        (SELECT DISTINCT lower(value) FROM {METADATA_CATALOG}.ducklake_metadata
+         WHERE key = 'data_file_format' AND scope = 'table' AND scope_id = writes.table_id),
+        (SELECT DISTINCT lower(value) FROM {METADATA_CATALOG}.ducklake_metadata
+         WHERE key = 'data_file_format' AND scope = 'schema'
+           AND scope_id IN (SELECT schema_id FROM {METADATA_CATALOG}.ducklake_table WHERE table_id = writes.table_id)),
+        (SELECT DISTINCT lower(value) FROM {METADATA_CATALOG}.ducklake_metadata
+         WHERE key = 'data_file_format' AND scope IS NULL),
+        'parquet')
+    LIMIT 1
+), '1') AS BIGINT);
+)",
+	                          StringUtil::Join(values, ", "));
+}
+
 unique_ptr<QueryResult> PostgresMetadataManager::Execute(DuckLakeSnapshot snapshot, string &query) {
 	SubstituteTransactionPlaceholders(snapshot, query);
 	auto &ducklake_catalog = transaction.GetCatalog();

@@ -303,6 +303,10 @@ public:
 	}
 	//! Advice added to the error of a commit that failed for good
 	virtual string CommitErrorHint(const string &message) const;
+	//! Returns SQL for a backend that validates the written formats inside its commit batch.
+	virtual string ValidateDataFileFormatsSql(const unordered_map<idx_t, string> &written_formats) const {
+		return string();
+	}
 	//! SQL that the commit of a transaction that changed options runs, so two commits cannot both insert an option
 	virtual string ConfigOptionLockSql() const {
 		return string();

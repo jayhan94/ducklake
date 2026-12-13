@@ -2908,6 +2908,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		if (files.empty()) {
 			return string();
 		}
+		string format_check;
 		if (!context.SupportsFileVisibilityEvents()) {
 			for (const auto &file : files) {
 				if (!file.format.empty() && !StringUtil::CIEquals(file.format, "parquet")) {
@@ -2938,7 +2939,10 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 					    file.table_id.index);
 				}
 			}
-			if (!written_formats.empty()) {
+			if (!written_formats.empty() && context.validate_data_file_formats_sql) {
+				format_check = context.validate_data_file_formats_sql(written_formats);
+			}
+			if (!written_formats.empty() && format_check.empty()) {
 				auto format_config = load_data_file_format_config();
 				unordered_map<idx_t, idx_t> table_schemas;
 				if (!format_config.schema_formats.empty()) {
@@ -2977,9 +2981,9 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			// fast-path: files were written directly via Appender, skip SQL emission
 			return string();
 		}
-		return DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(
-		    files, table_relative_paths(files, &DuckLakeFileInfo::file_name), context.SupportsV1_1Metadata(),
-		    context.SupportsFileVisibilityEvents());
+		return format_check + DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(
+		                          files, table_relative_paths(files, &DuckLakeFileInfo::file_name),
+		                          context.SupportsV1_1Metadata(), context.SupportsFileVisibilityEvents());
 	};
 
 	// write new data / data files
