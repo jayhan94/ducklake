@@ -1,0 +1,80 @@
+# name: test/sql/file_format/data_file_format_schema_commit.test
+# description: Concurrent empty-table and inherited-format changes must preserve schema compatibility
+# group: [file_format]
+
+require ducklake
+
+require parquet
+
+statement ok
+CALL ducklake_register_file_format('checkformat', '{"scan_function":"parquet_scan","copy_function":"parquet","file_extension":"checkformat","field_ids_option":"field_ids","supports_file_rotation":true,"unsupported_types":["INTERVAL"]}')
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/race.db' AS lake (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta')
+
+statement ok
+CREATE SCHEMA lake.s
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE lake.s.t (d INTERVAL)
+
+statement ok con2
+CALL ducklake_set_option('lake', 'data_file_format', 'checkformat', schema => 's')
+
+statement error con1
+COMMIT
+----
+does not support type INTERVAL
+
+# Verify the catalog state and a legal write after the rejected publication.
+
+query I
+SELECT count(*) FROM duckdb_tables()
+WHERE database_name = 'lake' AND schema_name = 's' AND table_name = 't'
+----
+0
+
+statement ok
+CREATE TABLE lake.s.t (i INTEGER)
+
+statement ok
+INSERT INTO lake.s.t VALUES (7)
+
+query I
+SELECT i FROM lake.s.t
+----
+7
+
+# Reverse commit order: publish the table after the format setter validated its original snapshot.
+statement ok
+CREATE SCHEMA lake.rev
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/race.db' AS other (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL ducklake_set_option('lake', 'data_file_format', 'checkformat', schema => 'rev')
+
+statement ok con2
+CREATE TABLE other.rev.t (d INTERVAL)
+
+statement error con1
+COMMIT
+----
+does not support type INTERVAL
+
+# Verify the catalog state and a legal write after the rejected publication.
+
+statement ok
+INSERT INTO other.rev.t VALUES (INTERVAL 3 DAY)
+
+query T
+SELECT d::VARCHAR FROM other.rev.t
+----
+3 days

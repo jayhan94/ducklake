@@ -86,6 +86,8 @@ struct DuckLakeCommitState {
 	bool supports_row_visibility = false;
 	//! The oid of each entry that gets its id in this commit
 	ducklake_entry_oids_t new_entry_oids;
+	//! Tables whose column definitions this commit writes
+	set<TableIndex> format_schema_tables;
 	//! The existing tables that get a new inlined data table in this commit
 	set<TableIndex> replaced_inlined_tables;
 	//! Set on a catalog that has the id counter row

@@ -10,6 +10,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_commit_state.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -130,11 +131,10 @@ DuckLakeTransactionState::~DuckLakeTransactionState() {
 }
 
 void DuckLakeTransactionState::CleanupFiles() {
-	if (files_owned_by_client) {
-		// the client that wrote the files removes them, also when the commit was passed on to another server
+	if (files_owned_by_client || commit_outcome != DuckLakeCommitOutcome::NOT_PUBLISHED) {
+		// A published or possibly published commit may already reference these files.
 		return;
 	}
-	// remove any files that were written
 	local_changes.CleanupFiles(db);
 }
 
@@ -2619,6 +2619,48 @@ FROM {METADATA_CATALOG}.ducklake_column WHERE (table_id, column_id) IN (%s))",
 	return result;
 }
 
+struct DataFileFormatConfig {
+	string global_format = "parquet";
+	unordered_map<idx_t, string> schema_formats;
+	unordered_map<idx_t, string> table_formats;
+
+	string Resolve(idx_t table_id, optional_idx schema_id) const {
+		auto tbl_it = table_formats.find(table_id);
+		if (tbl_it != table_formats.end()) {
+			return tbl_it->second;
+		}
+		if (schema_id.IsValid()) {
+			auto sch_it = schema_formats.find(schema_id.GetIndex());
+			if (sch_it != schema_formats.end()) {
+				return sch_it->second;
+			}
+		}
+		return global_format;
+	}
+};
+
+static DataFileFormatConfig LoadDataFileFormatConfig(const DuckLakeCommitContext &context) {
+	DataFileFormatConfig config;
+	auto meta_res = context.query_metadata("SELECT scope, scope_id, value FROM {METADATA_CATALOG}.ducklake_metadata "
+	                                       "WHERE key = 'data_file_format';");
+	meta_res->ThrowIfError("Failed to verify data_file_format during commit: ");
+	for (auto &row : *meta_res) {
+		auto val = StringUtil::Lower(row.GetValue<string>(2));
+		if (row.IsNull(0)) {
+			config.global_format = std::move(val);
+		} else {
+			auto scope = row.GetValue<string>(0);
+			auto scope_id = row.GetValue<idx_t>(1);
+			if (scope == "table") {
+				config.table_formats[scope_id] = std::move(val);
+			} else if (scope == "schema") {
+				config.schema_formats[scope_id] = std::move(val);
+			}
+		}
+	}
+	return config;
+}
+
 string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state,
                                                TransactionChangeInformation &transaction_changes,
                                                optional_ptr<vector<DuckLakeGlobalStatsInfo>> stats,
@@ -2736,6 +2778,12 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 	};
 	if (!new_tables.empty()) {
 		auto result = GetNewTables(commit_state, transaction_changes);
+		for (const auto &table : result.new_tables) {
+			commit_state.format_schema_tables.insert(table.id);
+		}
+		for (const auto &column : result.new_columns) {
+			commit_state.format_schema_tables.insert(column.table_id);
+		}
 		auto float_bounds = GetFloatBoundsToRewrite(commit_state, context);
 		vector<DuckLakePath> resolved_table_paths;
 		resolved_table_paths.reserve(result.new_tables.size());
@@ -2815,49 +2863,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += DuckLakeMetadataManager::WriteNewColumnMappings(result.new_column_mappings);
 	}
 
-	struct DataFileFormatConfig {
-		string global_format = "parquet";
-		unordered_map<idx_t, string> schema_formats;
-		unordered_map<idx_t, string> table_formats;
-
-		string Resolve(idx_t table_id, optional_idx schema_id) const {
-			auto tbl_it = table_formats.find(table_id);
-			if (tbl_it != table_formats.end()) {
-				return tbl_it->second;
-			}
-			if (schema_id.IsValid()) {
-				auto sch_it = schema_formats.find(schema_id.GetIndex());
-				if (sch_it != schema_formats.end()) {
-					return sch_it->second;
-				}
-			}
-			return global_format;
-		}
-	};
-	auto load_data_file_format_config = [&]() {
-		DataFileFormatConfig config;
-		auto meta_res =
-		    context.query_metadata("SELECT scope, scope_id, value FROM {METADATA_CATALOG}.ducklake_metadata "
-		                           "WHERE key = 'data_file_format';");
-		meta_res->ThrowIfError("Failed to verify data_file_format during commit: ");
-		for (auto &row : *meta_res) {
-			auto val = StringUtil::Lower(row.GetValue<string>(2));
-			if (row.IsNull(0)) {
-				config.global_format = std::move(val);
-			} else {
-				auto scope = row.GetValue<string>(0);
-				auto scope_id = row.GetValue<idx_t>(1);
-				if (scope == "table") {
-					config.table_formats[scope_id] = std::move(val);
-				} else if (scope == "schema") {
-					config.schema_formats[scope_id] = std::move(val);
-				}
-			}
-		}
-		return config;
-	};
 	if (context.HasDataFileFormatChanges() && context.SupportsFileVisibilityEvents() && context.query_metadata) {
-		auto format_config = load_data_file_format_config();
+		auto format_config = LoadDataFileFormatConfig(context);
 		string scope_filter;
 		if (!context.changed_global_data_file_format) {
 			vector<string> conditions;
@@ -2930,7 +2937,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 				format_check = context.validate_data_file_formats_sql(written_formats);
 			}
 			if (!written_formats.empty() && format_check.empty()) {
-				auto format_config = load_data_file_format_config();
+				auto format_config = LoadDataFileFormatConfig(context);
 				// New tables and their options are not visible to this query until the batch executes.
 				for (const auto &option : committed_table_options) {
 					if (option.option.key == "data_file_format") {
@@ -3509,6 +3516,40 @@ static string AttemptIdCounterMoveSql(const DuckLakeCommitState &commit_state) {
 	return DuckLakeMetadataManager::MoveIdCounterSql(read, ended);
 }
 
+//! On the writable branch the snapshot insert serializes DDL and data_file_format changes. Read
+//! the final schema and options in that same metadata transaction, not from the attached catalog cache.
+static void CheckCommitFormatSchemas(const DuckLakeCommitContext &context, const DuckLakeCommitState &state,
+                                     const string &data_path, const string &separator) {
+	const auto formats = LoadDataFileFormatConfig(context);
+	if (formats.global_format == "parquet" && formats.schema_formats.empty() && formats.table_formats.empty()) {
+		return;
+	}
+	auto catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
+	    state.commit_snapshot, context.query_metadata_with_snapshot, data_path, separator,
+	    context.SupportsV1_1Metadata(), context.SupportsRowVisibility(), context.commit_chain);
+	auto &db = *context.format_validation_database;
+	for (auto &table : catalog.tables) {
+		const auto table_id = table.id.index;
+		const auto schema_id = table.schema_id.index;
+		bool affected = state.format_schema_tables.count(table.id) ||
+		                context.changed_table_data_file_formats.count(table_id) ||
+		                (!formats.table_formats.count(table_id) &&
+		                 (context.changed_schema_data_file_formats.count(schema_id) ||
+		                  (context.changed_global_data_file_format && !formats.schema_formats.count(schema_id))));
+		if (!affected) {
+			continue;
+		}
+		const auto name = formats.Resolve(table_id, optional_idx(schema_id));
+		if (name == "parquet") {
+			continue;
+		}
+		auto format = DuckLakeFileFormats::Get(db).GetFormat(db, name);
+		for (const auto &column : table.columns) {
+			format->CheckSupportedType(DuckLakeTypes::FromColumnInfo(column));
+		}
+	}
+}
+
 void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transaction_changes,
                                       const DuckLakeRetryConfig &retry_config, const DuckLakeCommitContext &context) {
 	SnapshotAndStats commit_stats_snapshot;
@@ -3530,6 +3571,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 		auto attempt_dropped_file_stats = dropped_file_stats;
 		try {
 			can_retry = false;
+			if (context.start_attempt) {
+				context.start_attempt();
+			}
 			if (i > 0 || files_owned_by_client || attempt_changes.HasRefChanges()) {
 				// a retry, a commit of catalog-wide names or one from the older snapshot of a client checks first
 				commit_stats_snapshot = CheckForConflicts(attempt_changes, context);
@@ -3597,6 +3641,11 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 				batch_queries += changes;
 				batch_queries += WriteSnapshotChanges(commit_state, attempt_changes, context);
 			}
+			// Backends that publish with their batch need an in-batch validation instead.
+			const bool check_format_schemas =
+			    wrote_snapshot && context.SupportsRowVisibility() && context.format_validation_database &&
+			    !context.publishes_with_batch &&
+			    (!commit_state.format_schema_tables.empty() || context.HasDataFileFormatChanges());
 			// on a catalog that commits each statement, running the batch already sends the commit
 			commit_sent = context.publishes_with_batch;
 			auto res = context.execute_commit_batch(commit_snapshot, batch_queries);
@@ -3604,6 +3653,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 				auto &commit_error = res->GetErrorObject();
 				retryable_metadata_error = context.is_retryable_metadata_error(commit_error.RawMessage());
 				commit_error.Throw("Failed to flush changes into DuckLake: ");
+			}
+			if (check_format_schemas) {
+				CheckCommitFormatSchemas(context, commit_state, data_path, separator);
 			}
 			if (!expired_snapshots.empty()) {
 				context.cleanup_expired_snapshots(expired_snapshots);
@@ -3631,7 +3683,8 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 			}
 			// an internal error is a bug that a retry cannot fix
 			// a retryable metadata error in the conflict check is retried, a conflict that it finds is not
-			bool retry_on_error = error.Type() != ExceptionType::INTERNAL && !context.skip_retry() && retryable;
+			bool retry_on_error = commit_outcome == DuckLakeCommitOutcome::NOT_PUBLISHED &&
+			                      error.Type() != ExceptionType::INTERNAL && !context.skip_retry() && retryable;
 			if (retry_on_error) {
 				try {
 					context.verify_retry();
@@ -3650,6 +3703,9 @@ void DuckLakeTransactionState::Commit(const TransactionChangeInformation &transa
 			if (!retry_on_error || finished_retrying) {
 				// we abort after the max retry count
 				CleanupFiles();
+				if (commit_outcome == DuckLakeCommitOutcome::PUBLICATION_UNKNOWN) {
+					ErrorOfCommitOutcome(commit_outcome, error).Throw();
+				}
 				string error_message = "Failed to commit DuckLake transaction.\n";
 				// only an error that another retry could solve gets the advice to raise the retry count
 				if (retry_on_error) {

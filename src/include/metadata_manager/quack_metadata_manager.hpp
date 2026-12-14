@@ -29,6 +29,12 @@ public:
 	bool CommitsEachStatement() const override {
 		return true;
 	}
+	bool SupportsCommitScopedTransactions() const override {
+		return true;
+	}
+	void UseCommitScopedTransaction(bool enabled) override {
+		commit_scoped_transaction = enabled;
+	}
 	void ProbeServerCapabilities() override;
 	bool ProbeMetadataColumns() override;
 	bool CanSkipSnapshotFetch(const TransactionChangeInformation &changes) const override;
@@ -54,6 +60,9 @@ protected:
 		// the server's clock, the commit batch runs in a new server transaction
 		return "NOW()";
 	}
+
+private:
+	bool commit_scoped_transaction = false;
 };
 
 } // namespace duckdb

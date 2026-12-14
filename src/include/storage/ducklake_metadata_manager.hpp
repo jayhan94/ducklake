@@ -245,6 +245,12 @@ public:
 	virtual bool CommitsEachStatement() const {
 		return false;
 	}
+	//! Whether this backend needs explicit metadata transactions to keep file-format options atomic.
+	virtual bool SupportsCommitScopedTransactions() const {
+		return false;
+	}
+	virtual void UseCommitScopedTransaction(bool enabled) {
+	}
 	//! Whether the metadata is served remotely (e.g. over REST) rather than stored in an attached database
 	virtual bool IsRemote() const {
 		return false;

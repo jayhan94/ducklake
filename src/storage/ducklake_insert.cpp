@@ -580,6 +580,10 @@ DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckL
 	auto format = catalog.GetDataFileFormat(DatabaseInstance::GetDatabase(context), copy_input.schema_id,
 	                                        copy_input.table_id, &copy_input.table_options);
 	catalog.CheckDataFileFormatEncryption(*format);
+	// An inherited format can change independently of the table's schema.
+	if (format->GetName() != "parquet") {
+		format->CheckSupportedTypes(copy_input.columns);
+	}
 	copy_input.file_format = format->GetName();
 	auto info = format->CreateCopyInfo(copy_input, WrittenFieldIds(*copy_input.field_data, copy_input.virtual_columns));
 	string per_thread_output_str;
