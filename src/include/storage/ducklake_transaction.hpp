@@ -341,8 +341,11 @@ public:
 		return id >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START;
 	}
 	bool HasDataFileFormatChanges() const;
+	void PublishDataFileFormatOptions(idx_t snapshot_id);
 	void SetConfigOption(const DuckLakeConfigOption &option);
 	void ResetConfigOption(const DuckLakeConfigOption &option);
+	optional_ptr<const DuckLakeConfigOptionUndo> PendingDataFileFormat(SchemaIndex schema_id,
+	                                                                   TableIndex table_id) const;
 
 	void SetCommitMessage(const DuckLakeSnapshotCommit &option);
 	//! The initial default of the column that the next ADD COLUMN or ADD FIELD adds, set by the REST server

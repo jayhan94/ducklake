@@ -358,15 +358,24 @@ public:
 	string GenerateEncryptionKey(ClientContext &context) const;
 	void CheckDataFileFormatEncryption(const DuckLakeFileFormat &format) const;
 
+	bool TryGetDataFileFormatOption(string &result, const DuckLakeOptionScope &scope, bool include_global,
+	                                optional_ptr<const DuckLakeTransaction> transaction) const;
+	void InvalidatePendingDataFileFormatPlans();
+	void ApplyCommittedDataFileFormat(const DuckLakeConfigOption &option, bool reset, idx_t snapshot_id);
 	string GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
-	                             optional_ptr<const map<string, string>> table_options = nullptr) const;
+	                             optional_ptr<const map<string, string>> table_options = nullptr,
+	                             optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
 	shared_ptr<const DuckLakeFileFormat>
 	GetDataFileFormat(DatabaseInstance &db, SchemaIndex schema_id, TableIndex table_id,
-	                  optional_ptr<const map<string, string>> table_options = nullptr) const;
-	shared_ptr<const DuckLakeFileFormat> GetDataFileFormat(DatabaseInstance &db, const DuckLakeTableEntry &table) const;
+	                  optional_ptr<const map<string, string>> table_options = nullptr,
+	                  optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat>
+	GetDataFileFormat(DatabaseInstance &db, const DuckLakeTableEntry &table,
+	                  optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
 	shared_ptr<const DuckLakeFileFormat> ValidateAndPinTableFormat(SchemaIndex schema_id, TableIndex table_id,
 	                                                               const ColumnList &columns,
-	                                                               map<string, string> &table_options);
+	                                                               map<string, string> &table_options,
+	                                                               const DuckLakeTransaction &transaction);
 
 	//! The resolved DuckLake spec version of the attached catalog
 	DuckLakeVersion GetDuckLakeVersion() const {
@@ -572,6 +581,7 @@ private:
 private:
 	//! Invalidates prepared readers and writers after a format option changes; caller holds config_lock.
 	void InvalidateFileFormatPlans(const string &option);
+	map<pair<idx_t, idx_t>, idx_t> published_file_format_snapshots;
 
 	//! The oid of each loaded or committed entry
 	mutex entry_oids_lock;

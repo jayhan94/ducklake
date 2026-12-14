@@ -253,7 +253,7 @@ PhysicalOperator &DuckLakeCatalog::PlanUpdate(ClientContext &context, PhysicalPl
 	DuckLakeCopyInput copy_input(context, table);
 	copy_input.virtual_columns = InsertVirtualColumns::WRITE_ROW_ID;
 	auto &update_op = DuckLakeUpdate::PlanUpdateOperator(context, planner, op, child_plan, copy_input);
-	auto &verified_plan = DuckLakeVerifyNotNull::Plan(planner, table, update_op);
+	auto &verified_plan = DuckLakeVerifyNotNull::Plan(context, planner, table, update_op);
 
 	auto &transaction = DuckLakeTransaction::Get(context, *this);
 	if (!transaction.HasTransactionLocalInserts(table.GetTableId())) {

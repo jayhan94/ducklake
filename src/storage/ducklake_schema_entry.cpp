@@ -153,7 +153,8 @@ DuckLakeSchemaEntry::CreateTableExtended(CatalogTransaction transaction, BoundCr
 		    transaction.GetContext(), duck_catalog, base_info.options, table_entry->GetColumns(),
 		    table_entry->GetFieldData(), table_entry->GetPartitionData().get(), base_info.GetTableName());
 	}
-	duck_catalog.ValidateAndPinTableFormat(schema_id, table_id, table_entry->GetColumns(), resolved_options);
+	duck_catalog.ValidateAndPinTableFormat(schema_id, table_id, table_entry->GetColumns(), resolved_options,
+	                                       duck_transaction);
 	if (!resolved_options.empty()) {
 		table_entry->SetTableOptions(std::move(resolved_options));
 	}

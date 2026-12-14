@@ -1185,7 +1185,10 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 	}
 	RESTCommitTransactionResponse response;
 	try {
-		response = group_commit ? GetClient().GroupCommitTransaction(request) : GetClient().CommitTransaction(request);
+		// A format change publishes its own snapshot so its cached value has an unambiguous order.
+		response = group_commit && !flush_transaction.HasDataFileFormatChanges()
+		               ? GetClient().GroupCommitTransaction(request)
+		               : GetClient().CommitTransaction(request);
 	} catch (std::exception &ex) {
 		if (ErrorData(ex).Type() == ExceptionType::IO) {
 			// after a failed request or response the server might have committed
@@ -1199,7 +1202,10 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 	// the server answered: the commit is published, also if applying its answer fails
 	flush_transaction.ReportCommitOutcome(DuckLakeCommitOutcome::PUBLISHED);
 	if (RESTIsNull(response.snapshot)) {
-		// nothing was written that creates a snapshot (e.g. only options were set)
+		// Generic options don't create a snapshot. A data_file_format change always does.
+		if (flush_transaction.HasDataFileFormatChanges()) {
+			throw InternalException("REST commit published a data_file_format change without a snapshot");
+		}
 		flush_transaction.ApplyServerSideCommit(transaction_snapshot.schema_version);
 		return;
 	}
@@ -1219,8 +1225,13 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 		option.option.key = setting.key;
 		option.option.value = setting.value;
 		option.table_id = TableIndex(setting.table_id.value);
-		catalog.SetConfigOption(option);
+		if (option.option.key == "data_file_format") {
+			catalog.ApplyCommittedDataFileFormat(option, false, response.snapshot.snapshot_id);
+		} else {
+			catalog.SetConfigOption(option);
+		}
 	}
+	flush_transaction.PublishDataFileFormatOptions(response.snapshot.snapshot_id);
 	catalog.SetCommittedSnapshotId(response.snapshot.snapshot_id);
 	flush_transaction.ApplyServerSideCommit(response.snapshot.schema_version, response.snapshot.next_file_id);
 }

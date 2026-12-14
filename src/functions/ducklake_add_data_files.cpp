@@ -1151,7 +1151,7 @@ vector<DuckLakeDataFile> DuckLakeParquetFormat::AddExternalFiles(ClientContext &
 static void DuckLakeAddDataFilesExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &bind_data = data_p.bind_data->Cast<DuckLakeAddDataFilesData>();
 	auto &transaction = DuckLakeTransaction::Get(context, bind_data.catalog);
-	auto format = bind_data.catalog.GetDataFileFormat(*context.db, bind_data.table);
+	auto format = bind_data.catalog.GetDataFileFormat(*context.db, bind_data.table, &transaction);
 	auto files_to_add = format->AddExternalFiles(context, transaction, bind_data);
 	transaction.AppendFiles(bind_data.table.GetTableId(), std::move(files_to_add));
 }

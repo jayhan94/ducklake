@@ -1,0 +1,109 @@
+# name: test/sql/file_format/data_file_format_transaction_visibility.test
+# description: An uncommitted scoped format must not pin an unrelated transaction's table
+# group: [file_format]
+
+require ducklake
+
+require parquet
+
+statement ok
+CALL ducklake_register_file_format('checkformat', '{"scan_function":"parquet_scan","copy_function":"parquet","file_extension":"checkformat","field_ids_option":"field_ids","supports_file_rotation":true}')
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/shared.db' AS lake (DATA_PATH '{TEST_DIR}/files', DATA_INLINING_ROW_LIMIT 0, DUCKLAKE_VERSION '2.0-dev1')
+
+statement ok
+CREATE SCHEMA lake.s
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL ducklake_set_option('lake', 'data_file_format', 'checkformat', schema => 's')
+
+statement ok con2
+CREATE TABLE lake.s.t (i INTEGER)
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+INSERT INTO lake.s.t VALUES (7)
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/**/*.checkformat')
+----
+0
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/**/*.parquet')
+----
+1
+
+# The transaction sees its own pending default and publishes it on commit.
+statement ok
+CREATE SCHEMA lake.committed
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL ducklake_set_option('lake', 'data_file_format', 'checkformat', schema => 'committed')
+
+statement ok con1
+CREATE TABLE lake.committed.own_setting AS SELECT 8 AS i
+
+statement ok con1
+COMMIT
+
+statement ok con2
+CREATE TABLE lake.committed.committed_setting AS SELECT 9 AS i
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/**/*.checkformat')
+----
+2
+
+query II
+SELECT o.i, c.i FROM lake.committed.own_setting o CROSS JOIN lake.committed.committed_setting c
+----
+8	9
+
+# An empty table's pending RESET inherits the schema format only in its own transaction.
+statement ok
+CREATE TABLE lake.committed.explicit_parquet (i INTEGER) WITH (data_file_format = 'parquet')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE lake.committed.explicit_parquet RESET (data_file_format)
+
+statement ok con1
+INSERT INTO lake.committed.explicit_parquet VALUES (10)
+
+query I con1
+SELECT i FROM lake.committed.explicit_parquet
+----
+10
+
+query I con2
+SELECT count(*) FROM lake.committed.explicit_parquet
+----
+0
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+INSERT INTO lake.committed.explicit_parquet VALUES (11)
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/**/*.parquet')
+----
+2
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/files/**/*.checkformat')
+----
+2

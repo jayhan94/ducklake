@@ -354,7 +354,7 @@ unique_ptr<FunctionData> DuckLakeScanDeserialize(Deserializer &deserializer, Bou
 	auto &table_entry = Catalog::GetEntry(context, table_lookup).Cast<DuckLakeTableEntry>();
 
 	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
-	auto format = ducklake_catalog.GetDataFileFormat(*context.db, table_entry);
+	auto format = ducklake_catalog.GetDataFileFormat(*context.db, table_entry, &transaction);
 	if (!function.bind || format->GetName() != "parquet") {
 		auto on_not_found =
 		    format->GetName() == "parquet" ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;

@@ -61,7 +61,8 @@ public:
 
 public:
 	//! Adds the check to a plan that produces the physical columns of the table, if a column needs it
-	static PhysicalOperator &Plan(PhysicalPlanGenerator &planner, DuckLakeTableEntry &table, PhysicalOperator &plan);
+	static PhysicalOperator &Plan(ClientContext &context, PhysicalPlanGenerator &planner, DuckLakeTableEntry &table,
+	                              PhysicalOperator &plan);
 
 	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
 	                           GlobalOperatorState &gstate, OperatorState &state) const override;

@@ -50,7 +50,7 @@ static void ValidateDataFileFormatForTable(DuckLakeCatalog &catalog, DuckLakeTra
                                            DuckLakeTableEntry &table, const DuckLakeFileFormat &format) {
 	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
 	auto current_format =
-	    catalog.GetDataFileFormatName(schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions());
+	    catalog.GetDataFileFormatName(schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions(), &transaction);
 	if (!StringUtil::CIEquals(current_format, format.GetName()) && table.HasDataFiles(transaction)) {
 		throw InvalidInputException("Cannot change data_file_format on table %s because it already contains data files",
 		                            table.name);
@@ -77,7 +77,7 @@ static void ValidateDataFileFormatForScope(ClientContext &context, DuckLakeCatal
 		}
 		string override_val;
 		DuckLakeOptionScope scope(override_scope_id, entry.GetTableId(), &entry.GetTableOptions());
-		if (catalog.TryGetScopedConfigOption("data_file_format", override_val, scope)) {
+		if (catalog.TryGetDataFileFormatOption(override_val, scope, false, &transaction)) {
 			continue;
 		}
 		ValidateDataFileFormatForTable(catalog, transaction, entry, format);

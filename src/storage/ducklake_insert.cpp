@@ -577,8 +577,9 @@ private:
 DuckLakeCopyOptions DuckLakeInsert::GetCopyOptions(ClientContext &context, DuckLakeCopyInput &copy_input) {
 	auto &catalog = copy_input.catalog;
 	DuckLakeOptionScope scope(copy_input.schema_id, copy_input.table_id, &copy_input.table_options);
-	auto format = catalog.GetDataFileFormat(DatabaseInstance::GetDatabase(context), copy_input.schema_id,
-	                                        copy_input.table_id, &copy_input.table_options);
+	auto format =
+	    catalog.GetDataFileFormat(DatabaseInstance::GetDatabase(context), copy_input.schema_id, copy_input.table_id,
+	                              &copy_input.table_options, &DuckLakeTransaction::Get(context, catalog));
 	catalog.CheckDataFileFormatEncryption(*format);
 	// An inherited format can change independently of the table's schema.
 	if (format->GetName() != "parquet") {
@@ -808,12 +809,12 @@ DuckLakeVerifyNotNull::DuckLakeVerifyNotNull(PhysicalPlan &physical_plan, Physic
 	children.push_back(child);
 }
 
-PhysicalOperator &DuckLakeVerifyNotNull::Plan(PhysicalPlanGenerator &planner, DuckLakeTableEntry &table,
-                                              PhysicalOperator &plan) {
+PhysicalOperator &DuckLakeVerifyNotNull::Plan(ClientContext &context, PhysicalPlanGenerator &planner,
+                                              DuckLakeTableEntry &table, PhysicalOperator &plan) {
 	auto not_null_fields = table.GetNotNullFields();
 	vector<pair<idx_t, Identifier>> columns;
 	auto &catalog = table.ParentCatalog().Cast<DuckLakeCatalog>();
-	auto format = catalog.GetDataFileFormat(catalog.GetDatabase(), table);
+	auto format = catalog.GetDataFileFormat(catalog.GetDatabase(), table, &DuckLakeTransaction::Get(context, catalog));
 	for (auto &col : table.GetColumns().Physical()) {
 		if (!format->FileStatsShowNulls(col.Type()) && not_null_fields.count(col.Name())) {
 			columns.emplace_back(col.Physical().index, col.Name());
@@ -855,7 +856,7 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 		// LCOV_EXCL_STOP
 	}
 	auto &ducklake_table = op.table.Cast<DuckLakeTableEntry>();
-	auto &verified_plan = DuckLakeVerifyNotNull::Plan(planner, ducklake_table, *plan);
+	auto &verified_plan = DuckLakeVerifyNotNull::Plan(context, planner, ducklake_table, *plan);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
 	    context, planner, verified_plan, ducklake_table.schema, ducklake_table.GetColumns(), ducklake_table.name,
 	    ducklake_table.GetSortData(), SortOnInsert(ducklake_table), GetInliningLimit(context, ducklake_table));
@@ -887,7 +888,7 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 	    context, *this, create_info.options, columns, *field_data, partition_data.get(), create_info.GetTableName());
 
 	DuckLakeTypes::CheckSupportedTypes(columns, GetDuckLakeVersion());
-	ValidateAndPinTableFormat(duck_schema.GetSchemaId(), TableIndex(), columns, table_options);
+	ValidateAndPinTableFormat(duck_schema.GetSchemaId(), TableIndex(), columns, table_options, duck_transaction);
 
 	// No table id yet, so the WITH options stand in for the table scope
 	DuckLakeOptionScope scope(duck_schema.GetSchemaId(), TableIndex(), &table_options);

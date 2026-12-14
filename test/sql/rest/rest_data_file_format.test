@@ -80,3 +80,26 @@ SELECT id, label FROM dl.c_tbl ORDER BY id
 ----
 1	a
 3	c
+
+# A standalone format commit must refresh the REST client's cached schema default.
+statement ok
+CREATE SCHEMA dl.format_publish
+
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'cparq', schema => 'format_publish')
+
+statement ok
+CREATE TABLE dl.format_publish.inherited AS SELECT 7 AS id
+
+query I
+SELECT id FROM dl.format_publish.inherited
+----
+7
+
+query T rest_db:rest_server_con
+SELECT DISTINCT f.file_format
+FROM "__ducklake_metadata_rest_lake".ducklake_data_file f
+JOIN "__ducklake_metadata_rest_lake".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'inherited'
+----
+cparq
