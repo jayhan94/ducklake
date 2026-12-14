@@ -103,3 +103,24 @@ JOIN "__ducklake_metadata_rest_lake".ducklake_table t ON t.table_id = f.table_id
 WHERE t.table_name = 'inherited'
 ----
 cparq
+
+# An absent override can be reset without generating a snapshot.
+statement ok
+CREATE TABLE dl.format_publish.reset_only (id BIGINT) WITH (data_file_format = 'parquet')
+
+statement ok
+ALTER TABLE dl.format_publish.reset_only RESET (data_file_format)
+
+statement ok
+ALTER TABLE dl.format_publish.reset_only RESET (data_file_format)
+
+statement ok
+INSERT INTO dl.format_publish.reset_only VALUES (9)
+
+query T rest_db:rest_server_con
+SELECT DISTINCT f.file_format
+FROM "__ducklake_metadata_rest_lake".ducklake_data_file f
+JOIN "__ducklake_metadata_rest_lake".ducklake_table t ON t.table_id = f.table_id
+WHERE t.table_name = 'reset_only'
+----
+cparq

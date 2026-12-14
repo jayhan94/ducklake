@@ -1202,9 +1202,15 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 	// the server answered: the commit is published, also if applying its answer fails
 	flush_transaction.ReportCommitOutcome(DuckLakeCommitOutcome::PUBLISHED);
 	if (RESTIsNull(response.snapshot)) {
-		// Generic options don't create a snapshot. A data_file_format change always does.
-		if (flush_transaction.HasDataFileFormatChanges()) {
-			throw InternalException("REST commit published a data_file_format change without a snapshot");
+		// A RESET of an absent option is a no-op; only a SET necessarily creates a snapshot.
+		for (const auto &entry : requests) {
+			if (entry->type != RESTCommitRequestType::SET_OPTION) {
+				continue;
+			}
+			const auto &setting = entry->Cast<RESTSetOptionRequest>();
+			if (setting.option.key == "data_file_format" && !setting.reset) {
+				throw InternalException("REST commit published a data_file_format change without a snapshot");
+			}
 		}
 		flush_transaction.ApplyServerSideCommit(transaction_snapshot.schema_version);
 		return;
