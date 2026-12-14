@@ -552,6 +552,7 @@ RESTCreatedEntry DuckLakeRESTSerializer::Read(RESTJsonIn in) {
 JSONMutableValue DuckLakeRESTSerializer::Write(JSONWriter &writer, const DuckLakeDataFile &value) {
 	auto result = writer.CreateObject();
 	result.Add("path", RESTWriteValue<RESTPathCodec>(writer, value.file_name));
+	result.Add("file_format", RESTWriteValue<RESTStringCodec>(writer, value.format));
 	result.Add("record_count", RESTWriteValue<RESTUInt64Codec>(writer, value.row_count));
 	result.Add("file_size_bytes", RESTWriteValue<RESTUInt64Codec>(writer, value.file_size_bytes));
 	RESTWriteOptional<RESTUInt64Codec>(writer, result, "footer_size", value.footer_size,
@@ -583,6 +584,7 @@ DuckLakeDataFile DuckLakeRESTSerializer::Read(RESTJsonIn in) {
 	RESTExpectObject(in, "DataFile");
 	DuckLakeDataFile result;
 	RESTReadValue<RESTPathCodec>(in.Get("path"), result.file_name);
+	RESTReadOptional<RESTStringCodec>(in, "file_format", result.format, string("parquet"));
 	RESTReadValue<RESTUInt64Codec>(in.Get("record_count"), result.row_count);
 	RESTReadValue<RESTUInt64Codec>(in.Get("file_size_bytes"), result.file_size_bytes);
 	RESTReadOptional<RESTUInt64Codec>(in, "footer_size", result.footer_size);
@@ -791,6 +793,7 @@ JSONMutableValue DuckLakeRESTSerializer::Write(JSONWriter &writer, const DuckLak
 	RESTWriteOptional<RESTUInt64Codec>(writer, result, "footer_size", value.footer_size,
 	                                   !RESTIsNull(value.footer_size));
 	result.Add("format", RESTWriteValue<RESTFileFormatCodec>(writer, value.format));
+	result.Add("data_format", RESTWriteValue<RESTStringCodec>(writer, value.data_format));
 	RESTWriteOptional<RESTUInt64Codec>(writer, result, "row_count", value.row_count, !RESTIsNull(value.row_count));
 	RESTWriteOptional<RESTUInt64Codec>(writer, result, "row_group_count", value.row_group_count,
 	                                   !RESTIsNull(value.row_group_count));
@@ -806,6 +809,7 @@ DuckLakeFileData DuckLakeRESTSerializer::Read(RESTJsonIn in) {
 	RESTReadOptional<RESTUInt64Codec>(in, "file_size_bytes", result.file_size_bytes, 0);
 	RESTReadOptional<RESTUInt64Codec>(in, "footer_size", result.footer_size);
 	RESTReadOptional<RESTFileFormatCodec>(in, "format", result.format, DeleteFileFormat::PARQUET);
+	RESTReadOptional<RESTStringCodec>(in, "data_format", result.data_format, string("parquet"));
 	RESTReadOptional<RESTUInt64Codec>(in, "row_count", result.row_count);
 	RESTReadOptional<RESTUInt64Codec>(in, "row_group_count", result.row_group_count);
 	return result;

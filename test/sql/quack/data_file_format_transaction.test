@@ -1,0 +1,45 @@
+# name: test/sql/quack/data_file_format_transaction.test
+# description: Quack keeps file-format setting changes within the actual metadata transaction
+# group: [quack]
+
+require ducklake
+
+require parquet
+
+require quack
+
+require-env DUCKLAKE_CONNECTION quack:localhost:19999
+
+statement ok
+CALL ducklake_register_file_format('checkformat', '{"scan_function":"parquet_scan","copy_function":"parquet","file_extension":"checkformat","field_ids_option":"field_ids","supports_file_rotation":true,"unsupported_types":["INTERVAL"]}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{TEST_DIR}/{BASE_TEST_NAME}_files', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE SCHEMA lake.s
+
+statement ok
+BEGIN
+
+statement ok
+CALL ducklake_set_option('lake', 'data_file_format', 'checkformat', schema => 's')
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM "__ducklake_metadata_lake".ducklake_metadata WHERE key = 'data_file_format'
+----
+0
+
+statement ok
+CREATE TABLE lake.s.t (d INTERVAL)
+
+statement ok
+INSERT INTO lake.s.t VALUES (INTERVAL 4 DAY)
+
+query T
+SELECT d::VARCHAR FROM lake.s.t
+----
+4 days

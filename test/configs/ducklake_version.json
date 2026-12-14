@@ -418,6 +418,17 @@
         "test/sql/rest/rest_branch_names.test",
         "test/sql/retry/id_counter_conflict_branch_functions.test"
       ]
+    },
+    {
+      "reason": "Pluggable data file formats and data_file_format require DuckLake 2.0 and are not available when ducklake_default_version is pinned to 1.0",
+      "paths": [
+        "test/sql/file_format/register_file_format.test",
+        "test/sql/file_format/data_file_format_end_to_end.test",
+        "test/sql/file_format/data_file_format_encryption.test",
+        "test/sql/file_format/data_file_format_staged_commit.test",
+        "test/sql/remove_orphans/custom_format_orphan.test",
+        "test/sql/rest/rest_data_file_format.test"
+      ]
     }
   ]
 }

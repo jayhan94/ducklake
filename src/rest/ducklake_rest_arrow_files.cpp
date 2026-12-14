@@ -217,7 +217,7 @@ string_t Str(const string &value) {
 	return string_t(value.c_str(), NumericCast<uint32_t>(value.size()));
 }
 
-void WriteFile(VectorWriter<FileRow> &writer, const DuckLakeFileData &file) {
+void WriteFile(VectorWriter<FileRow> &writer, const DuckLakeFileData &file, bool is_delete_file) {
 	writer.WriteValue(
 	    [&](auto &path, auto &key, auto &size, auto &footer, auto &format, auto &row_count, auto &row_group_count) {
 		    path.WriteValue(Str(file.path));
@@ -228,10 +228,18 @@ void WriteFile(VectorWriter<FileRow> &writer, const DuckLakeFileData &file) {
 		    }
 		    size.WriteValue(file.file_size_bytes);
 		    WriteNumber(footer, file.footer_size);
-		    if (file.format == DeleteFileFormat::PARQUET) {
-			    format.WriteNull();
+		    if (is_delete_file) {
+			    if (file.format == DeleteFileFormat::PARQUET) {
+				    format.WriteNull();
+			    } else {
+				    format.WriteValue(Str(RESTFileFormatCodec::ToString(file.format)));
+			    }
 		    } else {
-			    format.WriteValue(Str(RESTFileFormatCodec::ToString(file.format)));
+			    if (file.data_format.empty() || StringUtil::CIEquals(file.data_format, "parquet")) {
+				    format.WriteNull();
+			    } else {
+				    format.WriteValue(Str(file.data_format));
+			    }
 		    }
 		    WriteNumber(row_count, file.row_count);
 		    WriteNumber(row_group_count, file.row_group_count);
@@ -239,7 +247,7 @@ void WriteFile(VectorWriter<FileRow> &writer, const DuckLakeFileData &file) {
 }
 
 //! A file, which is empty if the value is NULL
-DuckLakeFileData ReadFile(const RowValue<FileRow> &entry) {
+DuckLakeFileData ReadFile(const RowValue<FileRow> &entry, bool is_delete_file) {
 	DuckLakeFileData result;
 	if (!entry.IsValid()) {
 		return result;
@@ -255,27 +263,33 @@ DuckLakeFileData ReadFile(const RowValue<FileRow> &entry) {
 	ReadNumber(entry.GetChildValue<3>(), result.footer_size);
 	auto format = entry.GetChildValue<4>();
 	if (format.IsValid()) {
-		result.format = RESTFileFormatCodec::FromString(format.GetValue().GetString());
+		if (is_delete_file) {
+			result.format = RESTFileFormatCodec::FromString(format.GetValue().GetString());
+		} else {
+			result.data_format = format.GetValue().GetString();
+		}
 	}
 	ReadNumber(entry.GetChildValue<5>(), result.row_count);
 	ReadNumber(entry.GetChildValue<6>(), result.row_group_count);
 	return result;
 }
 
-//! A column of a file of the entries. A file that an entry can lack is NULL if it does
+//! A column of a file of the entries. A delete file that an entry can lack is NULL if it does
 template <class ENTRY>
-ArrowColumn<ENTRY> FileColumn(const char *name, DuckLakeFileData ENTRY::*member, bool optional) {
+ArrowColumn<ENTRY> FileColumn(const char *name, DuckLakeFileData ENTRY::*member, bool is_delete_file) {
 	return Column<FileRow, ENTRY>(
 	    name, FileType(),
-	    [member, optional](VectorWriter<FileRow> &writer, const ENTRY &entry) {
+	    [member, is_delete_file](VectorWriter<FileRow> &writer, const ENTRY &entry) {
 		    auto &file = entry.*member;
-		    if (optional && file.path.empty()) {
+		    if (is_delete_file && file.path.empty()) {
 			    writer.WriteNull();
 		    } else {
-			    WriteFile(writer, file);
+			    WriteFile(writer, file, is_delete_file);
 		    }
 	    },
-	    [member](const RowValue<FileRow> &value, ENTRY &entry) { entry.*member = ReadFile(value); });
+	    [member, is_delete_file](const RowValue<FileRow> &value, ENTRY &entry) {
+		    entry.*member = ReadFile(value, is_delete_file);
+	    });
 }
 
 //===--------------------------------------------------------------------===//

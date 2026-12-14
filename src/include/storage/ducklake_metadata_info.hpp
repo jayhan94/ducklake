@@ -167,6 +167,7 @@ struct DuckLakeFileInfo {
 	DataFileIndex id;
 	TableIndex table_id;
 	string file_name;
+	string format = "parquet";
 	idx_t row_count;
 	idx_t file_size_bytes;
 	optional_idx footer_size;
@@ -457,6 +458,7 @@ struct DuckLakeFileData {
 	idx_t file_size_bytes = 0;
 	optional_idx footer_size;
 	DeleteFileFormat format = DeleteFileFormat::PARQUET;
+	string data_format = "parquet";
 	//! The number of rows (for delete files: the deleted rows) and of row groups, if the metadata has them
 	optional_idx row_count;
 	optional_idx row_group_count;

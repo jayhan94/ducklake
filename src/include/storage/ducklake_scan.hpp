@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/enums/on_entry_not_found.hpp"
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -16,6 +17,7 @@
 #include "common/index.hpp"
 
 namespace duckdb {
+class DuckLakeFileFormat;
 class DuckLakeMultiFileList;
 class DuckLakeTableEntry;
 class DuckLakeTransaction;
@@ -26,11 +28,16 @@ class DuckLakeFunctions {
 public:
 	//! Table Functions
 	static TableFunction GetDuckLakeScanFunction(DatabaseInstance &instance);
+	static TableFunction GetDuckLakeScanFunction(DatabaseInstance &instance, const DuckLakeFileFormat &format,
+	                                             OnEntryNotFound on_not_found = OnEntryNotFound::THROW_EXCEPTION);
 
-	static unique_ptr<FunctionData> BindDuckLakeScan(ClientContext &context, const TableFunction &function);
-	static unique_ptr<FunctionData> BindDuckLakeScan(ClientContext &context, BoundTableFunction &function);
+	static unique_ptr<FunctionData> BindDuckLakeScan(ClientContext &context, const TableFunction &function,
+	                                                 const DuckLakeFileFormat &format);
+	static unique_ptr<FunctionData> BindDuckLakeScan(ClientContext &context, BoundTableFunction &function,
+	                                                 const DuckLakeFileFormat &format);
 
-	static CopyFunctionCatalogEntry &GetCopyFunction(ClientContext &context, const Identifier &name);
+	static CopyFunctionCatalogEntry &GetCopyFunction(ClientContext &context, const Identifier &name,
+	                                                 const string &extension_name = "");
 };
 
 //! Serialize/Deserialize callbacks for DuckLakeScan (used by table macro Copy)
@@ -60,6 +67,8 @@ struct DuckLakeFunctionInfo : public TableFunctionInfo {
 	string flush_sort_order_sql;
 	//! Whether the scan sees the uncommitted changes of its transaction, which an AT clause excludes
 	bool include_local_changes = true;
+	//! The data file format resolved for the scanned table
+	shared_ptr<const DuckLakeFileFormat> file_format;
 
 	shared_ptr<DuckLakeTransaction> GetTransaction();
 	bool CanUseGlobalStats();

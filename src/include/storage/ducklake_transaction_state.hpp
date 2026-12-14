@@ -76,6 +76,8 @@ struct DuckLakeCommitContext {
 	// LCOV_EXCL_START
 	std::function<void()> commit_connection = []() {
 	};
+	//! Starts an attempt's scoped metadata transaction and applies its deferred format options.
+	std::function<void()> start_attempt;
 	//! Rolls back the metadata connection if a transaction is active.
 	std::function<void()> try_rollback = []() {
 	};
@@ -95,6 +97,10 @@ struct DuckLakeCommitContext {
 	// LCOV_EXCL_STOP
 	//! Runs a metadata-DB query during post-commit cleanup.
 	std::function<unique_ptr<QueryResult>(string)> query_metadata;
+	//! Registry used to validate format capabilities against the schema being published.
+	DatabaseInstance *format_validation_database = nullptr;
+	//! Optional validation in the metadata commit batch, before files are inserted.
+	std::function<string(const unordered_map<idx_t, string> &)> validate_data_file_formats_sql;
 	//! The data path of a table the transaction snapshot sees, empty if the caller does not know it
 	std::function<string(TableIndex)> get_table_path = [](TableIndex) {
 		return string();
@@ -203,6 +209,14 @@ struct DuckLakeCommitContext {
 	}
 	//! The lineage the commit continues, main for a server side commit
 	DuckLakeBranchChain commit_chain = DuckLakeBranchChain::Main();
+	//! Scopes where this transaction changed data_file_format, revalidated against ducklake_data_file on commit/retry
+	bool changed_global_data_file_format = false;
+	unordered_set<idx_t> changed_schema_data_file_formats;
+	unordered_set<idx_t> changed_table_data_file_formats;
+	bool HasDataFileFormatChanges() const {
+		return changed_global_data_file_format || !changed_schema_data_file_formats.empty() ||
+		       !changed_table_data_file_formats.empty();
+	}
 	//! Column names of the inlined data tables under this catalog version.
 	DuckLakeInlinedColNames InlinedColNames() const {
 		return DuckLakeInlinedColNames(SupportsV1_1Metadata(), SupportsRowVisibility());

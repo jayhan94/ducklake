@@ -122,6 +122,7 @@ public:
 	    : transaction(transaction), context(context), table(bind_data.table), allow_missing(bind_data.allow_missing),
 	      ignore_extra_columns(bind_data.ignore_extra_columns), hive_partitioning(bind_data.hive_partitioning),
 	      skipped_fields(bind_data.table.GetSkippedStatsFields()) {
+		CollectLiveFieldIds(table.GetFieldData().GetFieldIds(), live_field_ids);
 		// the constraint is only enforced for the root columns, like it is for an insert
 		auto not_null_fields = table.GetNotNullFields();
 		for (auto &field_id : table.GetFieldData().GetFieldIds()) {
@@ -181,6 +182,8 @@ private:
 	map<string, string> hive_partitions;
 	bool hive_partitioning;
 	unordered_set<string> processed_files;
+	unordered_set<idx_t> live_field_ids;
+	optional_idx next_column_id;
 	unordered_set<idx_t> skipped_fields;
 	//! The types bound from the DuckDB type strings of the files
 	unordered_map<string, LogicalType> bound_types;
@@ -251,6 +254,9 @@ FROM parquet_full_metadata(%s)
 	using ParquetStatsRow = VectorStructType<int64_t, string_t, string_t, int64_t, int64_t, int64_t, ParquetBBoxRow,
 	                                         VectorListType<string_t>, bool, bool>;
 	using ParquetSchemaRow = VectorStructType<string_t, int64_t, string_t, int64_t, string_t, string_t, string_t>;
+	auto &fs = FileSystem::GetFileSystem(context);
+	const auto &data_path = transaction.GetCatalog().DataPath();
+	string canonical_data_prefix;
 	for (auto &row : *result) {
 		auto &chunk = row.GetChunk();
 		auto row_idx = row.GetRowInChunk();
@@ -261,7 +267,6 @@ FROM parquet_full_metadata(%s)
 		auto filepath = file_entry.GetChildValue<0>().GetValue().GetString();
 
 		// Use canonicalize path to detect duplicate files
-		auto &fs = FileSystem::GetFileSystem(context);
 		auto canonical_filepath = fs.CanonicalizePath(filepath);
 
 		// Check if we've already processed this file (can happen with overlapping globs)
@@ -275,16 +280,15 @@ FROM parquet_full_metadata(%s)
 		// a symlinked prefix (for example /tmp to /private/tmp), while orphan cleanup scans the configured data path.
 		// The canonical path remains the deduplication key, but the rebased path is persisted.
 		auto persisted_filepath = canonical_filepath;
-		auto &data_path = transaction.GetCatalog().DataPath();
-		if (!data_path.empty()) {
-			auto canonical_data_path = fs.CanonicalizePath(data_path);
+		if (!data_path.empty() && canonical_data_prefix.empty()) {
+			canonical_data_prefix = fs.CanonicalizePath(data_path);
 			auto path_separator = fs.PathSeparator(data_path);
-			if (!StringUtil::EndsWith(canonical_data_path, path_separator)) {
-				canonical_data_path += path_separator;
+			if (!StringUtil::EndsWith(canonical_data_prefix, path_separator)) {
+				canonical_data_prefix += path_separator;
 			}
-			if (StringUtil::StartsWith(canonical_filepath, canonical_data_path)) {
-				persisted_filepath = data_path + canonical_filepath.substr(canonical_data_path.size());
-			}
+		}
+		if (!canonical_data_prefix.empty() && StringUtil::StartsWith(canonical_filepath, canonical_data_prefix)) {
+			persisted_filepath = data_path + canonical_filepath.substr(canonical_data_prefix.size());
 		}
 
 		ParquetFileMetadata file;
@@ -1046,11 +1050,12 @@ void DuckLakeFileProcessor::DetermineMapping(ParquetFileMetadata &file) {
 
 	MapPartitionColumns(file);
 
-	// Before we map parquet columns to DuckLake columns, we need to validate that the parquet field ids are live.
-	unordered_set<idx_t> live_field_ids;
-	CollectLiveFieldIds(table.GetFieldData().GetFieldIds(), live_field_ids);
+	// The table layout and column id counter are fixed for this import.
+	if (!next_column_id.IsValid()) {
+		next_column_id = table.GetNextColumnId(transaction);
+	}
 	// a file this table wrote only has ids it gave out, so one with an id of a dropped column cannot be added
-	auto foreign_field_ids = HasForeignFieldIds(file.columns, table.GetNextColumnId(transaction));
+	auto foreign_field_ids = HasForeignFieldIds(file.columns, next_column_id.GetIndex());
 	ValidateParquetFieldIds(file, file.columns, live_field_ids, foreign_field_ids);
 
 	file.map_entries = MapColumns(file, file.columns, table.GetFieldData().GetFieldIds());
@@ -1146,7 +1151,8 @@ vector<DuckLakeDataFile> DuckLakeParquetFormat::AddExternalFiles(ClientContext &
 static void DuckLakeAddDataFilesExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &bind_data = data_p.bind_data->Cast<DuckLakeAddDataFilesData>();
 	auto &transaction = DuckLakeTransaction::Get(context, bind_data.catalog);
-	auto files_to_add = DuckLakeFileFormats::Parquet().AddExternalFiles(context, transaction, bind_data);
+	auto format = bind_data.catalog.GetDataFileFormat(*context.db, bind_data.table, &transaction);
+	auto files_to_add = format->AddExternalFiles(context, transaction, bind_data);
 	transaction.AppendFiles(bind_data.table.GetTableId(), std::move(files_to_add));
 }
 

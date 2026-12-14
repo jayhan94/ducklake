@@ -182,6 +182,7 @@ public:
 	}
 
 	const string &DataPath() const;
+	bool HasDataFiles(DuckLakeTransaction &transaction);
 	virtual_column_map_t GetVirtualColumns() const override;
 	vector<column_t> GetRowIdColumns() const override;
 
@@ -249,7 +250,7 @@ private:
 	                                          ColumnChangeInfo &result, optional_idx parent_idx,
 	                                          optional_idx &next_column_id);
 
-	void CheckSupportedType(const LogicalType &type);
+	void CheckSupportedType(const LogicalType &type, DuckLakeTransaction &transaction);
 
 protected:
 	ColumnList columns;

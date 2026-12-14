@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/storage/storage_extension.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "storage/ducklake_metadata_profile.hpp"
 
 namespace duckdb {
@@ -18,6 +19,7 @@ public:
 	DuckLakeStorageExtension();
 
 	DuckLakeMetadataProfiles metadata_profiles;
+	DuckLakeFileFormats file_formats;
 };
 
 } // namespace duckdb

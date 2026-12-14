@@ -659,7 +659,7 @@ void DuckLakeUtil::SetExtensionSetting(ClientContext &context, const string &nam
 	PhysicalSet::SetExtensionVariable(context, option, SetScope::SESSION, value);
 }
 
-using config_option_parser_t = DuckLakeFileFormat::config_option_parser_t;
+using config_option_parser_t = string (*)(ClientContext &context, const string &option, const Value &value);
 
 static string ParseUnsignedInteger(ClientContext &, const string &, const Value &val) {
 	return to_string(val.DefaultCastAs(LogicalType::UBIGINT).GetValue<idx_t>());
@@ -697,6 +697,14 @@ static string ParseBoolean(ClientContext &context, const string &, const Value &
 //! resolved against the table by the caller
 static string ParseSkippedStatsColumns(ClientContext &, const string &, const Value &) {
 	return string();
+}
+
+static string ParseDataFileFormat(ClientContext &, const string &, const Value &val) {
+	auto format = StringUtil::Lower(val.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>());
+	if (format.empty()) {
+		throw InvalidInputException("The data_file_format option cannot be empty");
+	}
+	return format;
 }
 
 struct DuckLakeOptionDefinition {
@@ -744,6 +752,7 @@ static constexpr DuckLakeOptionDefinition DUCKLAKE_OPTIONS[] = {
     {"sort_on_insert", "Whether to sort data on INSERT according to SET SORTED BY (default: true)", ParseBoolean},
     {"skip_stats_columns", "Columns for which min/max bounds are not recorded (counts are still recorded)",
      ParseSkippedStatsColumns},
+    {"data_file_format", "Data file format used to write new files (default: parquet)", ParseDataFileFormat},
 };
 
 static optional_ptr<const DuckLakeOptionDefinition> FindConfigOption(const string &option) {
@@ -760,29 +769,45 @@ Value DuckLakeUtil::GetConfigOptionDescription(const string &option) {
 	return definition ? Value(definition->description) : Value();
 }
 
-static config_option_parser_t GetConfigOptionParser(const string &option) {
+bool DuckLakeUtil::IsBuiltInConfigOption(const string &option) {
 	auto definition = FindConfigOption(option);
-	if (definition && definition->parser) {
-		return definition->parser;
-	}
-	auto parser = DuckLakeFileFormats::Parquet().GetConfigOptionParser(option);
-	if (!parser) {
-		throw NotImplementedException("Unsupported option %s", option);
-	}
-	return parser;
+	return (definition && definition->parser) || DuckLakeFileFormats::Parquet().HasConfigOption(option);
 }
 
-void DuckLakeUtil::ValidateConfigOptionName(const string &option) {
-	GetConfigOptionParser(option);
+void DuckLakeUtil::ValidateConfigOptionName(ClientContext &context, const string &option) {
+	if (IsBuiltInConfigOption(option)) {
+		return;
+	}
+	if (DuckLakeFileFormats::Get(*context.db).FindByConfigOption(option)) {
+		return;
+	}
+	throw NotImplementedException("Unsupported option %s", option);
 }
 
 string DuckLakeUtil::ParseConfigOptionValue(ClientContext &context, const string &option, const Value &val) {
-	auto parser = GetConfigOptionParser(option);
-	// a NULL list of columns clears skip_stats_columns
-	if (val.IsNull() && option != "skip_stats_columns") {
-		throw BinderException("The %s option can't be null.", option.c_str());
+	auto definition = FindConfigOption(option);
+	if (definition && definition->parser) {
+		// a NULL list of columns clears skip_stats_columns
+		if (val.IsNull() && option != "skip_stats_columns") {
+			throw BinderException("The %s option can't be null.", option.c_str());
+		}
+		return definition->parser(context, option, val);
 	}
-	return parser(context, option, val);
+	shared_ptr<const DuckLakeFileFormat> format;
+	if (DuckLakeFileFormats::Parquet().HasConfigOption(option)) {
+		format = DuckLakeFileFormats::ParquetPtr();
+	} else {
+		format = DuckLakeFileFormats::Get(*context.db).FindByConfigOption(option);
+	}
+	if (format) {
+		if (val.IsNull()) {
+			throw BinderException("The %s option can't be null.", option.c_str());
+		}
+		string result;
+		format->TryParseConfigOption(context, option, val, result);
+		return result;
+	}
+	throw NotImplementedException("Unsupported option %s", option);
 }
 
 void DuckLakeUtil::ValidateConfigOptionScope(const string &option, bool has_schema, bool has_table) {

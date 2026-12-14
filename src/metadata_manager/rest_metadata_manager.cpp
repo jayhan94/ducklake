@@ -815,6 +815,14 @@ RESTMetadataManager::GetTableInsertions(DuckLakeTableEntry &table, DuckLakeSnaps
 	return std::move(GetTableChanges(table, start_snapshot, snapshot, "insertions", projection).insertions);
 }
 
+bool RESTMetadataManager::TableHasDataFiles(DuckLakeTableEntry &table) {
+	auto snapshot = transaction.GetSnapshot();
+	if (!GetFilesForTable(table, snapshot, nullptr, false).empty()) {
+		return true;
+	}
+	return !GetTableInsertions(table, DuckLakeSnapshot(0, 0, 0, 0), snapshot).empty();
+}
+
 vector<DuckLakeDeleteScanEntry>
 RESTMetadataManager::GetTableDeletions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot,
                                        DuckLakeSnapshot snapshot, bool include_local_changes,
@@ -873,6 +881,19 @@ void RESTMetadataManager::OnCreateTable(DuckLakeSchemaEntry &schema, const Creat
 	}
 	for (auto &option : info.options) {
 		request.options[option.first] = option.second->ToString();
+	}
+	auto pinned_format = table.GetTableOptions().find("data_file_format");
+	if (pinned_format != table.GetTableOptions().end()) {
+		bool has_format_option = false;
+		for (auto &option : request.options) {
+			if (StringUtil::CIEquals(option.first, "data_file_format")) {
+				has_format_option = true;
+				break;
+			}
+		}
+		if (!has_format_option) {
+			request.options["data_file_format"] = Value(pinned_format->second).ToSQLString();
+		}
 	}
 	if (!table.comment.IsNull()) {
 		request.comment = table.comment.ToString();
@@ -1164,7 +1185,10 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 	}
 	RESTCommitTransactionResponse response;
 	try {
-		response = group_commit ? GetClient().GroupCommitTransaction(request) : GetClient().CommitTransaction(request);
+		// A format change publishes its own snapshot so its cached value has an unambiguous order.
+		response = group_commit && !flush_transaction.HasDataFileFormatChanges()
+		               ? GetClient().GroupCommitTransaction(request)
+		               : GetClient().CommitTransaction(request);
 	} catch (std::exception &ex) {
 		if (ErrorData(ex).Type() == ExceptionType::IO) {
 			// after a failed request or response the server might have committed
@@ -1178,7 +1202,16 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 	// the server answered: the commit is published, also if applying its answer fails
 	flush_transaction.ReportCommitOutcome(DuckLakeCommitOutcome::PUBLISHED);
 	if (RESTIsNull(response.snapshot)) {
-		// nothing was written that creates a snapshot (e.g. only options were set)
+		// A RESET of an absent option is a no-op; only a SET necessarily creates a snapshot.
+		for (const auto &entry : requests) {
+			if (entry->type != RESTCommitRequestType::SET_OPTION) {
+				continue;
+			}
+			const auto &setting = entry->Cast<RESTSetOptionRequest>();
+			if (setting.option.key == "data_file_format" && !setting.reset) {
+				throw InternalException("REST commit published a data_file_format change without a snapshot");
+			}
+		}
 		flush_transaction.ApplyServerSideCommit(transaction_snapshot.schema_version);
 		return;
 	}
@@ -1198,8 +1231,13 @@ void RESTMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tran
 		option.option.key = setting.key;
 		option.option.value = setting.value;
 		option.table_id = TableIndex(setting.table_id.value);
-		catalog.SetConfigOption(option);
+		if (option.option.key == "data_file_format") {
+			catalog.ApplyCommittedDataFileFormat(option, false, response.snapshot.snapshot_id);
+		} else {
+			catalog.SetConfigOption(option);
+		}
 	}
+	flush_transaction.PublishDataFileFormatOptions(response.snapshot.snapshot_id);
 	catalog.SetCommittedSnapshotId(response.snapshot.snapshot_id);
 	flush_transaction.ApplyServerSideCommit(response.snapshot.schema_version, response.snapshot.next_file_id);
 }

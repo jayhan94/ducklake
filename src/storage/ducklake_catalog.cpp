@@ -1,4 +1,5 @@
 #include "storage/ducklake_catalog.hpp"
+#include "storage/ducklake_file_format.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "rest/ducklake_rest_client.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -1265,7 +1266,23 @@ void DuckLakeCatalog::OnDetach(ClientContext &context) {
 }
 
 optional_idx DuckLakeCatalog::GetCatalogVersion(ClientContext &context) {
-	return DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
+	auto schema_version = DuckLakeTransaction::Get(context, *this).GetCatalogVersion();
+	if (!file_format_changed.load()) {
+		return schema_version;
+	}
+	lock_guard<mutex> guard(config_lock);
+	if (!file_format_plan_version || file_format_plan_schema_version != schema_version) {
+		file_format_plan_schema_version = schema_version;
+		file_format_plan_version = GetNewUncommittedCatalogVersion();
+	}
+	return file_format_plan_version;
+}
+
+void DuckLakeCatalog::InvalidateFileFormatPlans(const string &option) {
+	if (option == "data_file_format") {
+		file_format_plan_version = 0;
+		file_format_changed.store(true);
+	}
 }
 
 static option_map_t &GetOptionScope(DuckLakeOptions &options, const DuckLakeConfigOption &option) {
@@ -1294,6 +1311,9 @@ DuckLakeConfigOptionUndo DuckLakeCatalog::SetConfigOption(const DuckLakeConfigOp
 	auto &scope = GetOptionScope(options, option);
 	auto undo = GetConfigOptionUndo(scope, option);
 	scope[option.option.key] = option.option.value;
+	if (!undo.was_set || undo.previous_value != option.option.value) {
+		InvalidateFileFormatPlans(option.option.key);
+	}
 	return undo;
 }
 
@@ -1302,7 +1322,9 @@ DuckLakeConfigOptionUndo DuckLakeCatalog::ResetConfigOption(const DuckLakeConfig
 	auto &scope = GetOptionScope(options, option);
 	auto undo = GetConfigOptionUndo(scope, option);
 	undo.reset = true;
-	scope.erase(option.option.key);
+	if (scope.erase(option.option.key)) {
+		InvalidateFileFormatPlans(option.option.key);
+	}
 	return undo;
 }
 
@@ -1313,6 +1335,7 @@ void DuckLakeCatalog::UndoConfigOption(const DuckLakeConfigOptionUndo &undo) {
 	if (undo.reset) {
 		if (entry == scope.end() && undo.was_set) {
 			scope[undo.option.option.key] = undo.previous_value;
+			InvalidateFileFormatPlans(undo.option.option.key);
 		}
 		return;
 	}
@@ -1321,10 +1344,14 @@ void DuckLakeCatalog::UndoConfigOption(const DuckLakeConfigOptionUndo &undo) {
 		return;
 	}
 	if (undo.was_set) {
+		if (entry->second == undo.previous_value) {
+			return;
+		}
 		entry->second = undo.previous_value;
 	} else {
 		scope.erase(entry);
 	}
+	InvalidateFileFormatPlans(undo.option.option.key);
 }
 
 template <class SCOPE_MAP, class SCOPE_ID>
@@ -1400,6 +1427,133 @@ idx_t DuckLakeCatalog::GetTargetFileSize(ClientContext &context, const DuckLakeO
 		return DBConfig::ParseMemoryLimitOrMaximum(setting_val.ToString());
 	}
 	return GetConfigOption<idx_t>("target_file_size", scope, DEFAULT_TARGET_FILE_SIZE);
+}
+
+void DuckLakeCatalog::CheckDataFileFormatEncryption(const DuckLakeFileFormat &format) const {
+	if (IsEncrypted() && !format.SupportsEncryption()) {
+		throw NotImplementedException(
+		    "Data file format \"%s\" does not support encryption in an encrypted DuckLake catalog", format.GetName());
+	}
+}
+
+bool DuckLakeCatalog::TryGetDataFileFormatOption(string &result, const DuckLakeOptionScope &scope, bool include_global,
+                                                 optional_ptr<const DuckLakeTransaction> transaction) const {
+	static const string key = "data_file_format";
+	if (!transaction) {
+		return include_global ? TryGetConfigOption(key, result, scope) : TryGetScopedConfigOption(key, result, scope);
+	}
+	auto table_change =
+	    scope.table_id.IsValid() ? transaction->PendingDataFileFormat(SchemaIndex(), scope.table_id) : nullptr;
+	if (!table_change && scope.table_options) {
+		auto entry = scope.table_options->find(key);
+		if (entry != scope.table_options->end()) {
+			result = entry->second;
+			return true;
+		}
+	}
+	lock_guard<mutex> guard(config_lock);
+	auto pending = [&](SchemaIndex schema, TableIndex table) {
+		return transaction->PendingDataFileFormat(schema, table);
+	};
+	auto read_change = [&](const DuckLakeConfigOptionUndo &change) {
+		if (change.reset) {
+			return false;
+		}
+		result = change.option.option.value;
+		return true;
+	};
+	if (scope.table_id.IsValid()) {
+		if (table_change ? read_change(*table_change)
+		                 : TryGetOptionInScope(options.table_options, scope.table_id, key, result)) {
+			return true;
+		}
+	}
+	if (scope.schema_id.IsValid()) {
+		auto change = pending(scope.schema_id, TableIndex());
+		if (change ? read_change(*change) : TryGetOptionInScope(options.schema_options, scope.schema_id, key, result)) {
+			return true;
+		}
+	}
+	if (!include_global) {
+		return false;
+	}
+	if (auto change = pending(SchemaIndex(), TableIndex())) {
+		return read_change(*change);
+	}
+	auto global = options.config_options.find(key);
+	if (global == options.config_options.end()) {
+		return false;
+	}
+	result = global->second;
+	return true;
+}
+
+void DuckLakeCatalog::InvalidatePendingDataFileFormatPlans() {
+	lock_guard<mutex> guard(config_lock);
+	InvalidateFileFormatPlans("data_file_format");
+}
+
+void DuckLakeCatalog::ApplyCommittedDataFileFormat(const DuckLakeConfigOption &option, bool reset, idx_t snapshot_id) {
+	lock_guard<mutex> guard(config_lock);
+	// A different commit may finish refreshing this attachment first; don't overwrite newer metadata.
+	auto &latest = published_file_format_snapshots[{option.schema_id.index, option.table_id.index}];
+	if (latest > snapshot_id) {
+		return;
+	}
+	latest = snapshot_id;
+	auto &scope = GetOptionScope(options, option);
+	if (reset) {
+		scope.erase(option.option.key);
+	} else {
+		scope[option.option.key] = option.option.value;
+	}
+	InvalidateFileFormatPlans(option.option.key);
+}
+
+string DuckLakeCatalog::GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
+                                              optional_ptr<const map<string, string>> table_options,
+                                              optional_ptr<const DuckLakeTransaction> transaction) const {
+	string format_name;
+	if (!TryGetDataFileFormatOption(format_name, DuckLakeOptionScope(schema_id, table_id, table_options), true,
+	                                transaction) ||
+	    format_name.empty()) {
+		return "parquet";
+	}
+	return StringUtil::Lower(format_name);
+}
+
+shared_ptr<const DuckLakeFileFormat>
+DuckLakeCatalog::GetDataFileFormat(DatabaseInstance &db, SchemaIndex schema_id, TableIndex table_id,
+                                   optional_ptr<const map<string, string>> table_options,
+                                   optional_ptr<const DuckLakeTransaction> transaction) const {
+	auto format_name = GetDataFileFormatName(schema_id, table_id, table_options, transaction);
+	if (format_name == "parquet") {
+		return DuckLakeFileFormats::ParquetPtr();
+	}
+	if (!SupportsCustomDataFileFormats()) {
+		ThrowUnsupportedByVersion(GetDuckLakeVersion(), "non-Parquet data file formats");
+	}
+	return DuckLakeFileFormats::Get(db).GetFormat(db, format_name);
+}
+
+shared_ptr<const DuckLakeFileFormat>
+DuckLakeCatalog::GetDataFileFormat(DatabaseInstance &db, const DuckLakeTableEntry &table,
+                                   optional_ptr<const DuckLakeTransaction> transaction) const {
+	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
+	return GetDataFileFormat(db, schema.GetSchemaId(), table.GetTableId(), &table.GetTableOptions(), transaction);
+}
+
+shared_ptr<const DuckLakeFileFormat>
+DuckLakeCatalog::ValidateAndPinTableFormat(SchemaIndex schema_id, TableIndex table_id, const ColumnList &columns,
+                                           map<string, string> &table_options, const DuckLakeTransaction &transaction) {
+	auto format = GetDataFileFormat(GetDatabase(), schema_id, table_id, &table_options, &transaction);
+	if (format->GetName() != "parquet" && !table_options.count("data_file_format")) {
+		// pin non-Parquet tables to their creation-time format
+		table_options["data_file_format"] = format->GetName();
+	}
+	CheckDataFileFormatEncryption(*format);
+	format->CheckSupportedTypes(columns);
+	return format;
 }
 
 idx_t DuckLakeCatalog::GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table) {

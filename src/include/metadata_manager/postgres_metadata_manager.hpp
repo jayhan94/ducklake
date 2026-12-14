@@ -51,6 +51,7 @@ public:
 	bool ProbeMetadataColumns() override;
 	string CommitErrorWithoutQuery(const string &message) const override;
 	string ConfigOptionLockSql() const override;
+	string ValidateDataFileFormatsSql(const unordered_map<idx_t, string> &written_formats) const override;
 	string RowCompanionRenameSql(const string &kind) const override;
 
 	unique_ptr<QueryResult> Execute(DuckLakeSnapshot snapshot, string &query) override;

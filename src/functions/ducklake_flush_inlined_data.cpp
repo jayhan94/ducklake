@@ -44,10 +44,11 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 DuckLakeFlushData::DuckLakeFlushData(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                      DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-                                     string encryption_key_p, optional_idx partition_id, PhysicalOperator &child)
+                                     string encryption_key_p, optional_idx partition_id, PhysicalOperator &child,
+                                     string file_format_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       inlined_table(std::move(inlined_table_p)), encryption_key(std::move(encryption_key_p)),
-      partition_id(partition_id) {
+      partition_id(partition_id), file_format(std::move(file_format_p)) {
 	children.push_back(child);
 }
 
@@ -77,7 +78,7 @@ unique_ptr<GlobalSinkState> DuckLakeFlushData::GetGlobalSinkState(ClientContext 
 
 SinkResultType DuckLakeFlushData::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
-	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, true);
+	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, true, file_format);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -94,7 +95,9 @@ static set<PositionWithSnapshot> GetWrittenFileDeletes(ClientContext &context, c
 	file_data.path = file.file_name;
 	file_data.encryption_key = encryption_key;
 	file_data.file_size_bytes = file.file_size_bytes;
-	DuckLakeFileScanner scanner(context, DuckLakeFileFormats::Parquet(), file_data, true);
+	file_data.data_format = file.format.empty() ? "parquet" : file.format;
+	auto format = DuckLakeFileFormats::Get(*context.db).GetFormat(*context.db, file_data.data_format);
+	DuckLakeFileScanner scanner(context, *format, file_data, true);
 	auto &field_data = table.GetFieldData();
 	auto row_id_column =
 	    scanner.FindColumn(DuckLakeInsert::InternalColumnName(field_data, DuckLakeInsert::ROW_ID_COLUMN));
@@ -194,9 +197,10 @@ string DuckLakeFlushData::GetName() const {
 class DuckLakeLogicalFlush : public LogicalExtensionOperator {
 public:
 	DuckLakeLogicalFlush(TableIndex table_index, DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-	                     string encryption_key_p, optional_idx partition_id_p)
+	                     string encryption_key_p, optional_idx partition_id_p, string file_format_p = "parquet")
 	    : table_index(table_index), table(table), inlined_table(std::move(inlined_table_p)),
-	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id_p) {
+	      encryption_key(std::move(encryption_key_p)), partition_id(partition_id_p),
+	      file_format(std::move(file_format_p)) {
 	}
 
 	TableIndex table_index;
@@ -204,12 +208,13 @@ public:
 	DuckLakeInlinedTableInfo inlined_table;
 	string encryption_key;
 	optional_idx partition_id;
+	string file_format;
 
 public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<DuckLakeFlushData>(types, table, std::move(inlined_table), std::move(encryption_key),
-		                                       partition_id, child);
+		                                       partition_id, child, std::move(file_format));
 	}
 
 	string GetName() const override {
@@ -289,7 +294,8 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction = make_uniq<DuckLakeLogicalFlush>(binder.GenerateTableIndex(), table, inlined_table,
-	                                                  std::move(copy_input.encryption_key), partition_id);
+	                                                  std::move(copy_input.encryption_key), partition_id,
+	                                                  std::move(copy_input.file_format));
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }

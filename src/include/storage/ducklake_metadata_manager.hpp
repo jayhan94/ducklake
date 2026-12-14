@@ -245,6 +245,12 @@ public:
 	virtual bool CommitsEachStatement() const {
 		return false;
 	}
+	//! Whether this backend needs explicit metadata transactions to keep file-format options atomic.
+	virtual bool SupportsCommitScopedTransactions() const {
+		return false;
+	}
+	virtual void UseCommitScopedTransaction(bool enabled) {
+	}
 	//! Whether the metadata is served remotely (e.g. over REST) rather than stored in an attached database
 	virtual bool IsRemote() const {
 		return false;
@@ -303,6 +309,10 @@ public:
 	}
 	//! Advice added to the error of a commit that failed for good
 	virtual string CommitErrorHint(const string &message) const;
+	//! Returns SQL for a backend that validates the written formats inside its commit batch.
+	virtual string ValidateDataFileFormatsSql(const unordered_map<idx_t, string> &written_formats) const {
+		return string();
+	}
 	//! SQL that the commit of a transaction that changed options runs, so two commits cannot both insert an option
 	virtual string ConfigOptionLockSql() const {
 		return string();
@@ -534,6 +544,7 @@ public:
 	virtual vector<DuckLakeFileListEntry>
 	GetTableInsertions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot, DuckLakeSnapshot snapshot,
 	                   optional_ptr<const vector<DuckLakeProjectedColumn>> projection = nullptr);
+	virtual bool TableHasDataFiles(DuckLakeTableEntry &table);
 	virtual vector<DuckLakeDeleteScanEntry>
 	GetTableDeletions(DuckLakeTableEntry &table, DuckLakeSnapshot start_snapshot, DuckLakeSnapshot snapshot,
 	                  bool include_local_changes = true,

@@ -950,6 +950,7 @@ read it.
 | Field | Type | Description |
 |-------|------|-------------|
 | `path` | `path` | The path of the file. |
+| `file_format` | `string` (default `"parquet"`) | The format of the data file. |
 | `record_count` | `uint64` | The number of rows. |
 | `file_size_bytes` | `uint64` | The size of the file. |
 | `footer_size` | `uint64` (optional) | The size of the footer. |
@@ -1073,6 +1074,7 @@ A file that a client reads.
 | `file_size_bytes` | `uint64` (default `0`) | The size of the file. |
 | `footer_size` | `uint64` (optional) | The size of the footer of the file. |
 | `format` | [`FileFormat`](#fileformat) (default `"parquet"`) | The format of the file. |
+| `data_format` | `string` (default `"parquet"`) | The format of a data file. |
 | `row_count` | `uint64` (optional) | The number of rows of the file. For a delete file: the number of deleted rows. |
 | `row_group_count` | `uint64` (optional) | The number of row groups of the file. |
 

@@ -894,7 +894,11 @@ void DuckLakeTransaction::Start() {
 
 void DuckLakeTransaction::UndoConfigOptions() {
 	for (auto it = config_option_undo.rbegin(); it != config_option_undo.rend(); ++it) {
-		ducklake_catalog.UndoConfigOption(*it);
+		if (it->option.option.key == "data_file_format") {
+			ducklake_catalog.InvalidatePendingDataFileFormatPlans();
+		} else {
+			ducklake_catalog.UndoConfigOption(*it);
+		}
 	}
 	config_option_undo.clear();
 }
@@ -942,6 +946,9 @@ void DuckLakeTransaction::Commit() {
 	if (rewrote_config_options) {
 		// the retried commit wrote its options last, also where another transaction set them meanwhile
 		for (auto &change : config_option_undo) {
+			if (change.option.option.key == "data_file_format") {
+				continue;
+			}
 			if (change.reset) {
 				ducklake_catalog.ResetConfigOption(change.option);
 			} else {
@@ -1067,7 +1074,8 @@ bool DuckLakeTransaction::HasNewNameMaps() const {
 bool DuckLakeTransaction::ChangesMadeBesidesExpiry() const {
 	return state->SchemaChangesMade() || state->local_changes.HasChanges() || !state->dropped_files.empty() ||
 	       HasNewNameMaps() || !state->new_snapshot_tags.empty() || !state->dropped_snapshot_tags.empty() ||
-	       !state->new_branches.empty() || !state->dropped_branches.empty() || metadata_manager->HasPendingChanges();
+	       !state->new_branches.empty() || !state->dropped_branches.empty() || metadata_manager->HasPendingChanges() ||
+	       HasDataFileFormatChanges();
 }
 
 bool DuckLakeTransaction::ExpiresSnapshotsOnCommit() const {
@@ -1488,6 +1496,7 @@ DuckLakeFileInfo DuckLakeTransaction::BuildDataFileInfo(const DuckLakeDataFile &
 	data_file.id = DataFileIndex(commit_state.TakeFileId());
 	data_file.table_id = table_id;
 	data_file.file_name = file.file_name;
+	data_file.format = file.format.empty() ? "parquet" : StringUtil::Lower(file.format);
 	data_file.row_count = file.row_count;
 	data_file.file_size_bytes = file.file_size_bytes;
 	data_file.footer_size = file.footer_size;
@@ -1650,6 +1659,27 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
                                         const DuckLakeRetryConfig &retry_config) {
 	vector<unique_ptr<SQLStatement>> inlined_inserts;
 	DuckLakeCommitContext context;
+	const bool atomic_format_commit = ducklake_catalog.SupportsCustomDataFileFormats() &&
+	                                  metadata_manager->SupportsCommitScopedTransactions() &&
+	                                  (HasDataFileFormatChanges() || !state->new_tables.empty());
+	unique_lock<std::recursive_mutex> format_commit_lock(ducklake_catalog.GetMetadataQueryLock(), std::defer_lock);
+	if (atomic_format_commit) {
+		// Quack clients of the same attachment share the remote session.
+		format_commit_lock.lock();
+		context.start_attempt = [&]() {
+			metadata_manager->UseCommitScopedTransaction(true);
+			for (const auto &change : config_option_undo) {
+				if (change.option.option.key != "data_file_format") {
+					continue;
+				}
+				if (change.reset) {
+					metadata_manager->ResetConfigOption(change.option);
+				} else {
+					metadata_manager->SetConfigOption(change.option);
+				}
+			}
+		};
+	}
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
 		auto result = metadata_manager->Query(transaction_snapshot, q);
 		result->ThrowIfError("Failed to commit DuckLake transaction - failed to get snapshot and "
@@ -1750,9 +1780,16 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		}
 	};
 	context.commit_connection = [&]() {
+		if (atomic_format_commit) {
+			metadata_manager->UseCommitScopedTransaction(false);
+		}
 		connection->Commit();
 	};
 	context.try_rollback = [&]() {
+		if (atomic_format_commit) {
+			metadata_manager->UseCommitScopedTransaction(false);
+			committed_expiry.clear();
+		}
 		if (connection->context->transaction.HasActiveTransaction()) {
 			connection->Rollback();
 		}
@@ -1787,6 +1824,10 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.query_metadata_with_snapshot = [&](DuckLakeSnapshot s, string q) {
 		return metadata_manager->Query(s, q);
+	};
+	context.format_validation_database = &ducklake_catalog.GetDatabase();
+	context.validate_data_file_formats_sql = [&](const unordered_map<idx_t, string> &written_formats) {
+		return metadata_manager->ValidateDataFileFormatsSql(written_formats);
 	};
 	context.try_append_data_files = [&](DuckLakeSnapshot &snapshot, const vector<DuckLakeFileInfo> &files,
 	                                    const vector<DuckLakeTableInfo> &new_tables) {
@@ -1902,6 +1943,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		committed_snapshot.snapshot_id = snapshot_id;
 		committed_snapshot.next_catalog_id = next_catalog_id;
 		committed_snapshot.next_file_id = next_file_id;
+		PublishDataFileFormatOptions(snapshot_id);
 		ducklake_catalog.AdvanceColumnsWithValues(snapshot_id);
 	};
 	context.set_entry_oids = [&](const ducklake_entry_oids_t &oids) {
@@ -1909,7 +1951,11 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.set_table_options = [&](const vector<DuckLakeConfigOption> &options) {
 		for (auto &option : options) {
-			ducklake_catalog.SetConfigOption(option);
+			if (option.option.key == "data_file_format") {
+				ducklake_catalog.ApplyCommittedDataFileFormat(option, false, committed_snapshot.snapshot_id);
+			} else {
+				ducklake_catalog.SetConfigOption(option);
+			}
 		}
 	};
 	context.invalidate_table_stats_cache = [&](idx_t next_file_id, TableIndex table_id) {
@@ -1920,9 +1966,21 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	};
 	context.write_snapshot = ChangesMade();
 	// a catalog that commits each statement publishes the changes when it runs the batch
-	context.publishes_with_batch = metadata_manager->CommitsEachStatement();
+	context.publishes_with_batch = metadata_manager->CommitsEachStatement() && !atomic_format_commit;
 	context.catalog_version = ducklake_catalog.GetDuckLakeVersion();
 	context.commit_chain = ducklake_catalog.AttachedChain();
+	for (const auto &change : config_option_undo) {
+		if (change.option.option.key != "data_file_format") {
+			continue;
+		}
+		if (change.option.table_id.IsValid()) {
+			context.changed_table_data_file_formats.insert(change.option.table_id.index);
+		} else if (change.option.schema_id.IsValid()) {
+			context.changed_schema_data_file_formats.insert(change.option.schema_id.index);
+		} else {
+			context.changed_global_data_file_format = true;
+		}
+	}
 	context.snapshot_and_stats_query =
 	    metadata_manager->GetSnapshotAndStatsAndChangesQuery(transaction_snapshot, context.SupportsV1_1Metadata());
 	state->Commit(transaction_changes, retry_config, context);
@@ -1935,17 +1993,58 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 	}
 }
 
+void DuckLakeTransaction::PublishDataFileFormatOptions(idx_t snapshot_id) {
+	for (const auto &change : config_option_undo) {
+		if (change.option.option.key == "data_file_format") {
+			ducklake_catalog.ApplyCommittedDataFileFormat(change.option, change.reset, snapshot_id);
+		}
+	}
+}
+
+bool DuckLakeTransaction::HasDataFileFormatChanges() const {
+	return std::any_of(
+	    config_option_undo.begin(), config_option_undo.end(),
+	    [](const DuckLakeConfigOptionUndo &change) { return change.option.option.key == "data_file_format"; });
+}
+
+optional_ptr<const DuckLakeConfigOptionUndo> DuckLakeTransaction::PendingDataFileFormat(SchemaIndex schema_id,
+                                                                                        TableIndex table_id) const {
+	for (auto it = config_option_undo.rbegin(); it != config_option_undo.rend(); ++it) {
+		const auto &option = it->option;
+		if (option.option.key == "data_file_format" && option.schema_id == schema_id && option.table_id == table_id) {
+			return &*it;
+		}
+	}
+	return nullptr;
+}
+
 void DuckLakeTransaction::SetConfigOption(const DuckLakeConfigOption &option) {
-	// write the config option to the metadata
-	auto metadata_rows = metadata_manager->SetConfigOption(option);
+	const bool defer = option.option.key == "data_file_format" && metadata_manager->SupportsCommitScopedTransactions();
+	auto metadata_rows = defer ? 0 : metadata_manager->SetConfigOption(option);
 	// the catalog copy is not transactional - remember the previous value so a rollback can restore it
-	config_option_undo.push_back(ducklake_catalog.SetConfigOption(option));
+	if (option.option.key == "data_file_format") {
+		DuckLakeConfigOptionUndo pending;
+		pending.option = option;
+		config_option_undo.push_back(std::move(pending));
+		ducklake_catalog.InvalidatePendingDataFileFormatPlans();
+	} else {
+		config_option_undo.push_back(ducklake_catalog.SetConfigOption(option));
+	}
 	config_option_undo.back().metadata_rows = ConfigOptionRows(config_option_undo.size() - 1, metadata_rows);
 }
 
 void DuckLakeTransaction::ResetConfigOption(const DuckLakeConfigOption &option) {
-	if (metadata_manager->ResetConfigOption(option)) {
-		config_option_undo.push_back(ducklake_catalog.ResetConfigOption(option));
+	const bool defer = option.option.key == "data_file_format" && metadata_manager->SupportsCommitScopedTransactions();
+	if (defer || metadata_manager->ResetConfigOption(option)) {
+		if (option.option.key == "data_file_format") {
+			DuckLakeConfigOptionUndo pending;
+			pending.option = option;
+			pending.reset = true;
+			config_option_undo.push_back(std::move(pending));
+			ducklake_catalog.InvalidatePendingDataFileFormatPlans();
+		} else {
+			config_option_undo.push_back(ducklake_catalog.ResetConfigOption(option));
+		}
 	}
 }
 

@@ -1,0 +1,134 @@
+# name: test/sql/file_format/data_file_format_postgres_batch.test
+# description: PostgreSQL must reject a staged file when its format changes before the commit batch
+# group: [file_format]
+
+require-env DUCKLAKE_CI
+
+require-env DUCKLAKE_CONNECTION postgres:dbname=ducklakedb
+
+require ducklake
+
+require parquet
+
+require postgres_scanner
+
+statement ok
+CALL ducklake_register_file_format('batch_parquet', '{"extension":"parquet","file_extension":"bpq","scan_function":"parquet_scan","copy_function":"parquet","field_ids_option":"field_ids"}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{TEST_DIR}/{BASE_TEST_NAME}_files',
+    METADATA_SCHEMA 'ff_batch_{UUID}', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t (id INTEGER)
+
+statement ok writer
+BEGIN
+
+statement ok writer
+INSERT INTO dl.t VALUES (1)
+
+statement ok changer
+ALTER TABLE dl.t SET (data_file_format = 'batch_parquet')
+
+statement error writer
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+query II
+SELECT (SELECT count(*) FROM dl.t), (SELECT count(*) FROM ducklake_list_files('dl','t'))
+----
+0	0
+
+statement ok
+INSERT INTO dl.t VALUES (2)
+
+query I
+SELECT id FROM dl.t
+----
+2
+
+# The batch checks a new unpinned table against the concurrently committed default.
+statement ok writer
+BEGIN
+
+statement ok writer
+CREATE TABLE dl.new_table AS SELECT 5 AS id
+
+statement ok changer
+CALL ducklake_set_option('dl', 'data_file_format', 'batch_parquet')
+
+statement error writer
+COMMIT
+----
+Transaction conflict - data_file_format for table
+
+statement ok
+CREATE TABLE dl.new_table AS SELECT 6 AS id
+
+query I
+SELECT id FROM dl.new_table
+----
+6
+
+# Custom formats pin the table option, so create an unpinned Parquet table first.
+statement ok
+CALL ducklake_set_option('dl', 'data_file_format', 'parquet')
+
+statement ok
+CREATE TABLE dl.history AS SELECT 7 AS id
+
+statement ok
+CALL ducklake_create_branch('dl', 'before_drop')
+
+statement ok
+DROP TABLE dl.history
+
+statement error
+CALL ducklake_set_option('dl', 'data_file_format', 'batch_parquet')
+----
+Cannot change data_file_format on table history because it already contains data files
+
+# No data files are written by this ALTER; the final schema still has to fit the changed default.
+statement ok
+CALL ducklake_register_file_format('checkformat', '{"scan_function":"parquet_scan","copy_function":"parquet","file_extension":"checkformat","field_ids_option":"field_ids","supports_file_rotation":true,"unsupported_types":["INTERVAL"]}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS rc_lake (DATA_PATH '{TEST_DIR}/{BASE_TEST_NAME}_rc_files', METADATA_SCHEMA 'ff_rc_{UUID}', META_ISOLATION_LEVEL 'READ COMMITTED', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE SCHEMA rc_lake.s
+
+statement ok
+CREATE TABLE rc_lake.s.t (id INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE rc_lake.s.t ADD COLUMN d INTERVAL
+
+statement ok con2
+CALL ducklake_set_option('rc_lake', 'data_file_format', 'checkformat', schema => 's')
+
+statement error con1
+COMMIT
+----
+INTERVAL
+
+# Verify the catalog state and a legal write after the rejected publication.
+
+query I
+SELECT count(*) FROM duckdb_columns()
+WHERE database_name = 'rc_lake' AND schema_name = 's' AND table_name = 't' AND column_name = 'd'
+----
+0
+
+statement ok
+INSERT INTO rc_lake.s.t VALUES (7)
+
+query I
+SELECT id FROM rc_lake.s.t
+----
+7

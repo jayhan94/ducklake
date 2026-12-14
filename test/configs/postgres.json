@@ -72,10 +72,11 @@
       ]
     },
     {
-      "reason": "on_init ends with USE memory, which a DuckLake opened as the main database does not have",
+      "reason": "on_init ends with USE memory, which is not available when the test opens a named main database",
       "paths": [
         "test/sql/attach/ducklake_main_database.test",
         "test/sql/attach/ducklake_main_database_reopen.test",
+        "test/sql/file_format/data_file_format_staged_commit.test",
         "test/sql/functions/ducklake_commit_unknown_publication.test"
       ]
     },

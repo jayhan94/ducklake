@@ -78,6 +78,7 @@ struct DuckLakeRehomedEnd {
 
 struct DuckLakeDataFile {
 	string file_name;
+	string format = "parquet";
 	idx_t row_count;
 	idx_t file_size_bytes;
 	optional_idx footer_size;

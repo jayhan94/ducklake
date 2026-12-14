@@ -34,6 +34,7 @@ namespace duckdb {
 class DuckLakeRESTClient;
 struct CreateMacroInfo;
 struct DuckLakeMacroInfo;
+class DuckLakeFileFormat;
 struct DuckLakeCopyInput;
 struct DuckLakeMetadataProfile;
 struct DuckLakeGlobalStatsInfo;
@@ -355,6 +356,26 @@ public:
 	void SetEncryption(DuckLakeEncryption encryption);
 	//! Generate an encryption key for writing (or empty if encryption is disabled)
 	string GenerateEncryptionKey(ClientContext &context) const;
+	void CheckDataFileFormatEncryption(const DuckLakeFileFormat &format) const;
+
+	bool TryGetDataFileFormatOption(string &result, const DuckLakeOptionScope &scope, bool include_global,
+	                                optional_ptr<const DuckLakeTransaction> transaction) const;
+	void InvalidatePendingDataFileFormatPlans();
+	void ApplyCommittedDataFileFormat(const DuckLakeConfigOption &option, bool reset, idx_t snapshot_id);
+	string GetDataFileFormatName(SchemaIndex schema_id, TableIndex table_id,
+	                             optional_ptr<const map<string, string>> table_options = nullptr,
+	                             optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat>
+	GetDataFileFormat(DatabaseInstance &db, SchemaIndex schema_id, TableIndex table_id,
+	                  optional_ptr<const map<string, string>> table_options = nullptr,
+	                  optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat>
+	GetDataFileFormat(DatabaseInstance &db, const DuckLakeTableEntry &table,
+	                  optional_ptr<const DuckLakeTransaction> transaction = nullptr) const;
+	shared_ptr<const DuckLakeFileFormat> ValidateAndPinTableFormat(SchemaIndex schema_id, TableIndex table_id,
+	                                                               const ColumnList &columns,
+	                                                               map<string, string> &table_options,
+	                                                               const DuckLakeTransaction &transaction);
 
 	//! The resolved DuckLake spec version of the attached catalog
 	DuckLakeVersion GetDuckLakeVersion() const {
@@ -383,6 +404,9 @@ public:
 	//! Whether the catalog rows keep their birth and end in companion tables, the layout of 2.0
 	bool SupportsRowVisibility() const {
 		return duckdb::SupportsRowVisibility(ducklake_version);
+	}
+	bool SupportsCustomDataFileFormats() const {
+		return ducklake_version >= DuckLakeVersion::V2_0_DEV1;
 	}
 	//! Whether an expiry commits a snapshot whose changes list the expired snapshots
 	bool RecordsExpiredSnapshots() const {
@@ -555,6 +579,10 @@ private:
 	void AssignStableOid(CatalogEntry &entry, idx_t id);
 
 private:
+	//! Invalidates prepared readers and writers after a format option changes; caller holds config_lock.
+	void InvalidateFileFormatPlans(const string &option);
+	map<pair<idx_t, idx_t>, idx_t> published_file_format_snapshots;
+
 	//! The oid of each loaded or committed entry
 	mutex entry_oids_lock;
 	ducklake_entry_oids_t entry_oids;
@@ -565,6 +593,10 @@ private:
 	optional_idx loaded_name_map_index;
 	//! The configuration lock
 	mutable mutex config_lock;
+	//! Option-only transactions do not advance the snapshot schema version.
+	atomic<bool> file_format_changed {false};
+	idx_t file_format_plan_version = 0;
+	idx_t file_format_plan_schema_version = 0;
 	//! The DuckLake options
 	DuckLakeOptions options;
 	//! The path separator

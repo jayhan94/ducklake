@@ -22,10 +22,10 @@ unique_ptr<QueryResult> QuackMetadataManager::Query(string &query) {
 
 	auto metadata_catalog_name_literal =
 	    SQLString::ToString(ducklake_catalog.MetadataDatabaseName().GetIdentifierName());
-	auto wrapper = StringUtil::Format("CALL system.main.quack_query_by_name(%s, %s)", metadata_catalog_name_literal,
-	                                  SQLString(query));
+	auto wrapper = StringUtil::Format("CALL system.main.quack_query_by_name(%s, %s%s)", metadata_catalog_name_literal,
+	                                  SQLString(query), commit_scoped_transaction ? ", use_transaction := true" : "");
 	auto result = transaction.ExecuteRaw(std::move(wrapper));
-	if (result->HasError()) {
+	if (result->HasError() && !commit_scoped_transaction) {
 		// cleanup
 		string reset = "ROLLBACK; BEGIN TRANSACTION;";
 		transaction.ExecuteRaw(reset);
@@ -63,6 +63,9 @@ unique_ptr<QueryResult> QuackMetadataManager::Execute(DuckLakeSnapshot snapshot,
 unique_ptr<QueryResult> QuackMetadataManager::ExecuteInTransaction(string &query) {
 	// hold the lock through the rollback
 	lock_guard<std::recursive_mutex> guard(transaction.GetCatalog().GetMetadataQueryLock());
+	if (commit_scoped_transaction) {
+		return Query(query);
+	}
 	return DuckLakeMetadataManager::ExecuteInTransaction(query);
 }
 
@@ -135,7 +138,7 @@ static bool HasNewInlinedFileDeletes(DuckLakeTransaction &transaction) {
 }
 
 bool QuackMetadataManager::CanSkipSnapshotFetch(const TransactionChangeInformation &changes) const {
-	if (RequiresClientSideCommit(transaction)) {
+	if (transaction.HasDataFileFormatChanges() || RequiresClientSideCommit(transaction)) {
 		return false;
 	}
 	return ExecuteRetrialsServerSide() && IsDataOnlyCommit(changes);
@@ -145,7 +148,8 @@ void QuackMetadataManager::FlushChangesServerSide(DuckLakeTransaction &flush_tra
                                                   DuckLakeSnapshot transaction_snapshot,
                                                   const TransactionChangeInformation &transaction_changes,
                                                   const DuckLakeRetryConfig &retry_config) {
-	if (!IsDataOnlyCommit(transaction_changes) || RequiresClientSideCommit(flush_transaction)) {
+	if (flush_transaction.HasDataFileFormatChanges() || !IsDataOnlyCommit(transaction_changes) ||
+	    RequiresClientSideCommit(flush_transaction)) {
 		flush_transaction.RunCommitLoop(transaction_snapshot, transaction_changes, retry_config);
 		return;
 	}

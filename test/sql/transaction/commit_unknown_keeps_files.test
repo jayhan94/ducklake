@@ -1,0 +1,44 @@
+# name: test/sql/transaction/commit_unknown_keeps_files.test
+# description: An uncertain metadata result is not permission to retry or remove payload files.
+# group: [transaction]
+
+require ducklake
+
+require parquet
+
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/unknown-metadata.db' AS lake (DATA_PATH '{TEST_DIR}/unknown-data', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE lake.t (i INTEGER)
+
+statement ok
+SET auto_checkpoint_skip_wal_threshold = 0
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO lake.t VALUES (42)
+
+statement ok
+SET wal_autocheckpoint_entries = 1
+
+statement ok
+PRAGMA debug_checkpoint_abort = 'before_header_non_fatal'
+
+statement error
+COMMIT
+----
+It is unknown whether the transaction was committed
+
+statement ok
+PRAGMA debug_checkpoint_abort = 'none'
+
+statement ok
+SET wal_autocheckpoint_entries = 0
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/unknown-data/**/*.parquet')
+----
+1
