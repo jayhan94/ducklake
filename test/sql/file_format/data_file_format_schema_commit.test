@@ -10,7 +10,7 @@ statement ok
 CALL ducklake_register_file_format('checkformat', '{"scan_function":"parquet_scan","copy_function":"parquet","file_extension":"checkformat","field_ids_option":"field_ids","supports_file_rotation":true,"unsupported_types":["INTERVAL"]}')
 
 statement ok
-ATTACH 'ducklake:{TEST_DIR}/race.db' AS lake (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta')
+ATTACH 'ducklake:{TEST_DIR}/race.db' AS lake (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta', DUCKLAKE_VERSION '2.0-dev1')
 
 statement ok
 CREATE SCHEMA lake.s
@@ -53,7 +53,7 @@ statement ok
 CREATE SCHEMA lake.rev
 
 statement ok
-ATTACH 'ducklake:{TEST_DIR}/race.db' AS other (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta')
+ATTACH 'ducklake:{TEST_DIR}/race.db' AS other (DATA_PATH '{TEST_DIR}/race_data', DATA_INLINING_ROW_LIMIT 0, METADATA_CATALOG 'format_meta', DUCKLAKE_VERSION '2.0-dev1')
 
 statement ok con1
 BEGIN
